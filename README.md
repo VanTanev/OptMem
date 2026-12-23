@@ -9,7 +9,7 @@ It keeps the intent of the original author and adds some fixes:
 - `note` and `nap` read lines from a quoted heredoc, so the shell does not change them.
 - Memory text has no dates. OptMem records dates separately.
 - A nap distills by a ranked keep order.
-- A default `wake` is one part.
+- Default `wake` is 160 lines (~12k–17k tokens), and Antigravity sessions hand long `wake` and `recall` output through a temp file for `read_file` so middle-truncation does not drop lines.
 - A memory that contains a line separator stays one line, and `wake` rebuilds a torn summary.
 
 ![how OptMem works](anim/optmem.gif)
@@ -53,13 +53,14 @@ background.
 
 ```sh
 memo config                  # show the sizes
-memo config WAKE_LINES=300   # how many lines wake prints (80 ≈ 7k tokens, one part)
+memo config WAKE_LINES=300   # how many lines wake prints (160 by default)
 memo config WAKE_LINES=      # back to the default
 ```
 
-`WAKE_LINES` is the only size worth touching, and it is a reading budget, not
-a storage budget: change it whenever, in either direction, and nothing is
-recomputed.
+`WAKE_LINES` is the only size worth touching, and it is a reading budget, not a storage budget: change it whenever, in either direction, and nothing is recomputed.
+The default is `160` (~38 KB, ~12k–17k tokens): in a 4-model blinded evaluation on a 4,956-memory store, `160` reached the top open-task scores (tying `240` on planning), hit 100% on superseded rules, more than doubled 2–5 day term survival, and typically fits Antigravity's single-read `read_file` window (while factual QA keeps rising at `240` and `400`).
+
+![why OptMem defaults to 160 wake lines](docs/wake-160-eval.svg)
 
 Records are fixed width, so position *is* identity and every lookup is one
 seek. At a million memories (608 MB), `wake` takes 0.03s.

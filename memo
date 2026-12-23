@@ -12,6 +12,7 @@
   {memo} import <file>    bulk-load dated memories (bootstrap only).
 
 The memories live in ~/.optmem/memory, or in $MEMORY_DIR if set.
+Exit status: 0 when done, 1 on error.
 See github.com/VanTanev/OptMem.
 """
 
@@ -24,6 +25,7 @@ import math
 import os
 import re
 import sys
+import tempfile
 from collections import Counter, deque
 
 
@@ -64,13 +66,11 @@ ME = pretty(__file__)
 # what it means. `memo config` shows and edits them. The globals below start
 # at these defaults, so a memory that overrides nothing follows the tool.
 KNOBS = {
-    "WAKE_LINES": (80, "the memory context: how many lines wake prints"),
+    "WAKE_LINES": (160, "the memory context: how many lines wake prints"),
     "ENTRY_CHARS": (280, "the longest one memory may be, in bytes"),
     "PART_CHARS": (25000, "output paging: largest part, in bytes"),
     "PART_LINES": (500, "output paging: largest part, in lines"),
 }
-# ~7k tokens of dense text, in one part: 80 lines of at most ~300 bytes each
-# fit PART_CHARS, so a default wake is one command.
 WAKE_LINES = KNOBS["WAKE_LINES"][0]
 ENTRY_CHARS = KNOBS["ENTRY_CHARS"][0]
 BYTES_PER_ENGLISH_WORD = 8
@@ -82,10 +82,13 @@ def target_words():
 
 # Every harness truncates a command that prints too much, and each drops a
 # different piece: Claude Code cuts the middle at 30,000 chars, pi cuts the
-# head at 50 KB, Codex budgets 10,000 tokens. So the memory is handed over in
-# parts that fit all of them. These are transport limits, not memory limits.
+# head at 50 KB, Codex budgets 10,000 tokens, Antigravity cuts the middle at
+# ~10 KB while its read_file allows 46,080 bytes / 800 lines.
 PART_CHARS = KNOBS["PART_CHARS"][0]
 PART_LINES = KNOBS["PART_LINES"][0]
+AGY_STDOUT_CHARS = 8500
+AGY_FILE_CHARS = 39000
+AGY_FILE_LINES = 750
 
 RAW_MAX = 16  # blocks up to this many memories compress from the raw log
 
@@ -1337,12 +1340,14 @@ def cmd_init(d, args):
                           words=target_words()).rstrip())
 
 
-def paginate(lines):
+def paginate(lines, max_chars=None, max_lines=None):
     """Split the document into parts that survive any harness's output cap."""
+    cap_chars = PART_CHARS if max_chars is None else max_chars
+    cap_lines = PART_LINES if max_lines is None else max_lines
     parts, cur, size = [], [], 0
     for line in lines:
         n = len(line.encode()) + 1
-        if cur and (len(cur) >= PART_LINES or size + n > PART_CHARS):
+        if cur and (len(cur) >= cap_lines or size + n > cap_chars):
             parts.append(cur)
             cur, size = [], 0
         cur.append(line)
@@ -1350,6 +1355,36 @@ def paginate(lines):
     if cur:
         parts.append(cur)
     return parts
+
+
+def in_antigravity():
+    return bool(os.environ.get("ANTIGRAVITY_AGENT"))
+
+
+def write_handoff(prefix, text):
+    fd, path = tempfile.mkstemp(prefix=prefix, suffix=".txt")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    return path
+
+
+def render_wake_part(d, T, parts, k):
+    out = []
+    if len(parts) > 1:
+        out.append("Your memory, part %d of %d, oldest first (%s)."
+                   % (k, len(parts), plural(T, "memory")))
+    out.append("\n".join(parts[k - 1]))
+    if k < len(parts):
+        # This footer is the only instruction that survives every harness's
+        # truncation (pi drops the HEAD of a long output), so it has to say
+        # both that the read is unfinished and how to continue it.
+        out.append("Not awake yet. Run: %s wake %d %d" % (ME, k + 1, T))
+    else:
+        out.append("You are awake.")
+        nap = next_nap(d, T)
+        if nap:
+            out.append("\n" + nap)
+    return "\n".join(out)
 
 
 def cmd_wake(d, args):
@@ -1398,28 +1433,24 @@ def cmd_wake(d, args):
                 die("The summary of #%d-%d is blank. Run: %s forget %d-%d"
                     % (lo, hi - 1, ME, lo, hi - 1))
             lines.append("#%d-%d %s" % (lo, hi - 1, s))
-    parts = paginate(lines)
+    agy_file = (in_antigravity()
+                and sum(len(l.encode()) + 1 for l in lines) > AGY_STDOUT_CHARS)
+    if agy_file:
+        parts = paginate(lines, AGY_FILE_CHARS, AGY_FILE_LINES)
+    else:
+        parts = paginate(lines)
     if not 1 <= k <= len(parts):
         die("No part %d: the memory has %s. Run: %s wake"
             % (k, plural(len(parts), "part"), ME))
-    if len(parts) > 1:
-        # The count is here so the T in `memo wake 2 296` reads as what it
-        # is: the snapshot this document was written from.
-        print("Your memory, part %d of %d, oldest first (%s)."
-              % (k, len(parts), plural(T, "memory")))
-    print("\n".join(parts[k - 1]))
-    if k < len(parts):
-        # This footer is the only instruction that survives every harness's
-        # truncation (pi drops the HEAD of a long output), so it has to say
-        # both that the read is unfinished and how to continue it.
-        print("Not awake yet. Run: %s wake %d %d" % (ME, k + 1, T))
-    else:
-        # always, even for a one-part memory: the contract an agent is given
-        # is "run parts until one says awake", so it must always arrive
-        print("You are awake.")
-        nap = next_nap(d, T)
-        if nap:
-            print("\n" + nap)
+    body = render_wake_part(d, T, parts, k)
+    if agy_file or (in_antigravity() and len(body.encode()) > AGY_STDOUT_CHARS):
+        path = write_handoff("optmem-wake-", body + "\n")
+        print("Not awake yet. Part %d of %d (%s, %s) was written to:\n  %s\n"
+              "Read the entire file with read_file before doing anything else."
+              % (k, len(parts), plural(len(parts[k - 1]), "line"),
+                 plural(T, "memory"), path))
+        return
+    print(body)
 
 
 def cmd_note(d, args):
@@ -1511,6 +1542,8 @@ def cmd_recall(d, args):
     # One pass, keeping only the newest matches that fit the cap `wake`
     # respects -- a vague regex matches the whole log, and the whole log does
     # not fit in a harness's output or in memory.
+    agy = in_antigravity()
+    cap_bytes = min(PART_CHARS, AGY_FILE_CHARS) if agy else PART_CHARS
     hits, out, size = 0, deque(), 0
     for e in log_scan(d):
         line = "#%d %s %s" % e
@@ -1519,17 +1552,23 @@ def cmd_recall(d, args):
         hits += 1
         out.append(line)
         size += len(line.encode()) + 1
-        while size > PART_CHARS:
+        while size > cap_bytes or (agy and len(out) > AGY_FILE_LINES):
             size -= len(out.popleft().encode()) + 1
     if not hits:
         print("No match.")
         return
-    print("\n".join(out))
     if len(out) < hits:
-        print("Newest %d of %s. Narrow the regex."
-              % (len(out), plural(hits, "match")))
+        tail = "Newest %d of %s. Narrow the regex." % (len(out), plural(hits, "match"))
     else:
-        print("%s." % plural(hits, "match"))
+        tail = "%s." % plural(hits, "match")
+    body = "\n".join(out) + "\n" + tail
+    if agy and len(body.encode()) > AGY_STDOUT_CHARS:
+        path = write_handoff("optmem-recall-", body + "\n")
+        print("Recall output (%s, %d bytes) was written to:\n  %s\n"
+              "Read the file with read_file."
+              % (plural(len(out), "line"), len(body.encode()), path))
+        return
+    print(body)
 
 
 def cmd_zoom(d, args):
@@ -1608,7 +1647,7 @@ COMMANDS = {"init": cmd_init, "wake": cmd_wake, "note": cmd_note,
 
 def main():
     usage = __doc__.strip().format(memo=ME)
-    if len(sys.argv) < 2:
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
         print(usage)
         sys.exit(0)
     cmd = sys.argv[1]
@@ -1616,6 +1655,9 @@ def main():
         print("No such command: %s\n" % cmd, file=sys.stderr)
         print(usage, file=sys.stderr)
         sys.exit(1)
+    if sys.argv[2:] in (["-h"], ["--help"]):
+        print(usage)
+        sys.exit(0)
     try:
         # `init` is the only command that may run without an existing memory:
         # it is the one that creates it. Every other command refuses, so a
