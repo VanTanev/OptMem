@@ -109,10 +109,13 @@ class Result:
         self.returncode, self.stdout, self.stderr = returncode, stdout, stderr
 
 
-def run(*args, store=None):
+def run(*args, store=None, antigravity=False):
     """One `memo` command, in-process. Spawning an interpreter per call cost
     ~40ms x ~2000 naps; the cross-process behaviour that genuinely needs real
     processes (the lock) is tested with real processes below."""
+    saved_agy = os.environ.pop("ANTIGRAVITY_AGENT", None)
+    if antigravity:
+        os.environ["ANTIGRAVITY_AGENT"] = "1"
     os.environ["MEMORY_DIR"] = store or d
     for k, v in DEFAULTS.items():
         setattr(cli, k, v)
@@ -124,7 +127,25 @@ def run(*args, store=None):
             cli.COMMANDS[args[0]](sd, list(args[1:]))
     except SystemExit as e:
         code = e.code if isinstance(e.code, int) else 0
+    finally:
+        os.environ.pop("ANTIGRAVITY_AGENT", None)
+        if saved_agy is not None:
+            os.environ["ANTIGRAVITY_AGENT"] = saved_agy
     return Result(code, out.getvalue(), err.getvalue())
+
+
+def read_handoff(stdout, kind):
+    m = re.search(r"^\s+(\S+optmem-%s-\S+\.txt)$" % kind, stdout, re.M)
+    check(bool(m), "antigravity %s did not print a handoff file:\n%s" % (kind, stdout))
+    if not m:
+        return None
+    p = m.group(1)
+    if os.name != "nt":
+        check((os.stat(p).st_mode & 0o777) == 0o600,
+              "handoff file mode is not 0600: %o" % (os.stat(p).st_mode & 0o777))
+    text = open(p, encoding="utf-8").read()
+    os.unlink(p)
+    return text
 
 
 def nap_id(out):
@@ -140,6 +161,14 @@ def offered(out):
 
 
 # the real entry point still has to work: shebang, argv parsing, exit code
+help_r = subprocess.run(memo + ["--help"], capture_output=True, text=True)
+check(help_r.returncode == 0 and "OptMem:" in help_r.stdout and not help_r.stderr,
+      "--help failed: " + help_r.stdout + help_r.stderr)
+sub_help = subprocess.run(memo + ["note", "--help"], env=dict(os.environ, MEMORY_DIR=d),
+                          capture_output=True, text=True)
+check(sub_help.returncode == 0 and "OptMem:" in sub_help.stdout
+      and not os.path.exists(os.path.join(d, "LOG.txt")),
+      "subcommand --help failed or touched store: " + sub_help.stdout + sub_help.stderr)
 smoke = subprocess.run(memo + ["wake"], env=dict(os.environ, MEMORY_DIR=d),
                        capture_output=True, text=True)
 check(smoke.returncode == 0 and "No memories yet" in smoke.stdout,
@@ -315,11 +344,95 @@ check(naps == len(complete(N)), "did %d naps, expected %d" % (naps, len(complete
 r = run("wake")
 check(r.returncode == 0, "wake still refuses after a full nap chain")
 
-# at the default sizes, a full memory of full-length lines is one part:
-# a wake is one command
-r = run("wake")
-check("You are awake." in r.stdout and len(r.stdout) <= PART_CHARS + 2000,
-      "a default wake needs more than one part:\n" + r.stdout[-300:])
+def_parts, k = [], 1
+while True:
+    r = run("wake", str(k))
+    if r.returncode != 0:
+        break
+    check(len(r.stdout) <= PART_CHARS + 2000,
+          "default wake part %d exceeds PART_CHARS: %d" % (k, len(r.stdout)))
+    def_parts.append([l for l in r.stdout.splitlines() if l.startswith("#")])
+    if "You are awake." in r.stdout:
+        break
+    k += 1
+check(sum(len(p) for p in def_parts) == WAKE_LINES,
+      "default wake delivered %d lines, want %d"
+      % (sum(len(p) for p in def_parts), WAKE_LINES))
+
+with open(os.path.join(d, "config"), "w") as f:
+    f.write("WAKE_LINES = 120\n")
+r_agy = run("wake", antigravity=True)
+check(r_agy.returncode == 0, "antigravity wake failed: " + r_agy.stderr)
+check("Not awake yet." in r_agy.stdout and "You are awake." not in r_agy.stdout,
+      "antigravity wake must not claim awake on stdout:\n" + r_agy.stdout)
+check(len(r_agy.stdout.encode()) <= cli.AGY_STDOUT_CHARS,
+      "antigravity wake stdout too large: %d" % len(r_agy.stdout.encode()))
+htext = read_handoff(r_agy.stdout, "wake")
+if htext is not None:
+    hlines = [l for l in htext.splitlines() if l.startswith("#")]
+    check(len(hlines) == 120,
+          "antigravity wake file had %d lines, want 120" % len(hlines))
+    check(htext.rstrip().endswith("You are awake."),
+          "antigravity wake file must end with `You are awake.`")
+open(os.path.join(d, "config"), "w").write("")
+
+d_small = tempfile.mkdtemp(prefix="optmem-agy-small-")
+run("note", "one short memory", store=d_small)
+r_agy_s = run("wake", store=d_small, antigravity=True)
+check(r_agy_s.returncode == 0 and "You are awake." in r_agy_s.stdout
+      and "read_file" not in r_agy_s.stdout,
+      "small antigravity wake should print directly to stdout:\n" + r_agy_s.stdout)
+shutil.rmtree(d_small)
+
+r_agy_rec = run("recall", "memory number", antigravity=True)
+check(r_agy_rec.returncode == 0 and len(r_agy_rec.stdout.encode()) <= cli.AGY_STDOUT_CHARS,
+      "antigravity recall stdout too large:\n" + r_agy_rec.stdout[:300])
+rtext = read_handoff(r_agy_rec.stdout, "recall")
+if rtext is not None:
+    check("Narrow the regex" in rtext and "#1999 " in rtext,
+          "antigravity recall file missed matches:\n" + rtext[-300:])
+    check(len(rtext.encode()) <= 46080 and len(rtext.splitlines()) <= 800,
+          "antigravity recall file exceeds read_file cap: %d bytes / %d lines"
+          % (len(rtext.encode()), len(rtext.splitlines())))
+
+# dense 280-byte wake with a worst-case 16-memory pending nap must stay inside
+# read_file's 46,080-byte / 800-line single-read cap on every part
+d_dense = tempfile.mkdtemp(prefix="optmem-agy-dense-")
+os.makedirs(os.path.join(d_dense, "TREE"))
+cli.log_append(d_dense, [("2026-12-01", ("d%04d " % i + "x" * 280)[:280])
+                         for i in range(160)])
+for sz in (2, 4, 8):
+    for lo in range(0, 160, sz):
+        cli.tree_put(d_dense, lo, lo + sz, ("s%d-%d " % (lo, lo + sz - 1) + "y" * 280)[:280])
+dense_lines, dk, dT = [], 1, None
+while True:
+    dargs = ("wake",) if dk == 1 else ("wake", str(dk), str(dT))
+    rd = run(*dargs, store=d_dense, antigravity=True)
+    check(rd.returncode == 0, "antigravity dense wake %d failed: %s" % (dk, rd.stderr))
+    check("Not awake yet." in rd.stdout and "You are awake." not in rd.stdout,
+          "antigravity dense stdout must not claim awake:\n" + rd.stdout)
+    check(len(rd.stdout.encode()) <= cli.AGY_STDOUT_CHARS,
+          "antigravity dense stdout too large: %d" % len(rd.stdout.encode()))
+    dtext = read_handoff(rd.stdout, "wake")
+    if dtext is None:
+        break
+    check(len(dtext.encode()) <= 46080 and len(dtext.splitlines()) <= 800,
+          "antigravity wake file %d exceeds read_file cap: %d bytes / %d lines"
+          % (dk, len(dtext.encode()), len(dtext.splitlines())))
+    dense_lines.extend(l for l in dtext.split("You are awake.", 1)[0].splitlines()
+                       if l.startswith("#"))
+    if "You are awake." in dtext:
+        check("Distill memories #0-15 " in dtext,
+              "dense wake missed pending 16-memory nap:\n" + dtext[-400:])
+        break
+    mn = re.search(r"Not awake yet\. Run: .* wake (\d+) (\d+)", dtext)
+    check(bool(mn), "antigravity multi-part file missing next-part command:\n" + dtext[-200:])
+    if not mn:
+        break
+    dk, dT = int(mn.group(1)), int(mn.group(2))
+check(dk > 1 and len(dense_lines) == 160,
+      "antigravity dense wake delivered %d lines across %d parts" % (len(dense_lines), dk))
+shutil.rmtree(d_dense)
 
 # the document survives pagination, and every part fits every harness's cap
 with open(os.path.join(d, "config"), "w") as f:
