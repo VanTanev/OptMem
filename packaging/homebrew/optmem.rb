@@ -9,8 +9,10 @@ cask "optmem" do
   version "__VERSION__"
 
   on_macos do
-    url "https://github.com/VanTanev/OptMem/releases/download/v#{version}/optmem-macos-universal.tar.gz"
-    sha256 "__SHA256_MACOS_UNIVERSAL__"
+    on_arm do
+      url "https://github.com/VanTanev/OptMem/releases/download/v#{version}/optmem-macos-arm64.tar.gz"
+      sha256 "__SHA256_MACOS_ARM64__"
+    end
   end
 
   on_linux do

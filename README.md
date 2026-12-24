@@ -18,7 +18,7 @@ It keeps the original append-only fixed-width store format and adds:
 
 ## Install
 
-On Linux (`x86_64` with x86-64-v3/AVX2, `arm64`) or macOS (`universal2`, with Intel requiring x86-64-v3/AVX2):
+On Linux (`x86_64` with x86-64-v3/AVX2, `arm64`) or macOS (Apple Silicon `arm64`):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/VanTanev/OptMem/main/install.sh | sh

@@ -5,7 +5,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/VanTanev/OptMem/main/install.sh | sh
 #
 # Set OPTMEM_VERSION=vX.Y.Z to install a specific release instead of latest.
-# Prebuilt x86_64 binaries (Linux and Intel macOS) require x86-64-v3 (AVX2) CPUs.
+# Prebuilt Linux x86_64 binaries require x86-64-v3 (AVX2) CPUs.
 
 set -eu
 
@@ -22,8 +22,8 @@ case "$os:$arch" in
   Linux:aarch64|Linux:arm64)
     archive="optmem-linux-arm64.tar.gz"
     ;;
-  Darwin:arm64|Darwin:aarch64|Darwin:x86_64)
-    archive="optmem-macos-universal.tar.gz"
+  Darwin:arm64|Darwin:aarch64)
+    archive="optmem-macos-arm64.tar.gz"
     ;;
   *)
     echo "Unsupported platform: $os/$arch." >&2

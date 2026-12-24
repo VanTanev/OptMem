@@ -74,7 +74,7 @@ jobs:
           name: optmem-linux-arm64
           path: dist/optmem-linux-arm64.tar.gz
 
-  build-macos-universal:
+  build-macos-arm64:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -82,26 +82,20 @@ jobs:
         run: |
           curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/${BLOOD_COMMIT}/tools/install/install.sh" | sh -s -- --version "${BLOOD_VERSION}"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - name: Build arm64 + x86_64 universal2 binary
+      - name: Build macOS arm64 binary
         run: |
           mkdir -p dist
           blood pkg fetch
           blood load .
-          blood build --release --target aarch64-apple-darwin -o dist/memo-arm64
-          blood build --release --target x86_64-apple-darwin -o dist/memo-x86_64
-          lipo -create -output dist/memo dist/memo-arm64 dist/memo-x86_64
-          chmod +x dist/memo dist/memo-x86_64
+          blood build --release --target aarch64-apple-darwin -o dist/memo
+          chmod +x dist/memo
           file dist/memo
           python3 test.py --bin dist/memo
-          if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
-            softwareupdate --install-rosetta --agree-to-license
-          fi
-          python3 test.py --bin dist/memo-x86_64
-          tar -C dist -czf "dist/optmem-macos-universal.tar.gz" memo
+          tar -C dist -czf "dist/optmem-macos-arm64.tar.gz" memo
       - uses: actions/upload-artifact@v4
         with:
-          name: optmem-macos-universal
-          path: dist/optmem-macos-universal.tar.gz
+          name: optmem-macos-arm64
+          path: dist/optmem-macos-arm64.tar.gz
 
   build-windows-x86_64:
     runs-on: windows-latest
@@ -133,7 +127,7 @@ jobs:
     needs:
       - build-linux-x86_64
       - build-linux-arm64
-      - build-macos-universal
+      - build-macos-arm64
       - build-windows-x86_64
     permissions:
       contents: write
@@ -152,12 +146,12 @@ jobs:
           sha256sum optmem-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
           VER="${TAG#v}"
-          SHA_MAC="$(awk '/optmem-macos-universal\.tar\.gz$/ {print $1}' SHA256SUMS.txt)"
+          SHA_MAC="$(awk '/optmem-macos-arm64\.tar\.gz$/ {print $1}' SHA256SUMS.txt)"
           SHA_X64="$(awk '/optmem-linux-x86_64\.tar\.gz$/ {print $1}' SHA256SUMS.txt)"
           SHA_ARM="$(awk '/optmem-linux-arm64\.tar\.gz$/ {print $1}' SHA256SUMS.txt)"
           sed \
             -e "s/__VERSION__/${VER}/g" \
-            -e "s/__SHA256_MACOS_UNIVERSAL__/${SHA_MAC}/g" \
+            -e "s/__SHA256_MACOS_ARM64__/${SHA_MAC}/g" \
             -e "s/__SHA256_LINUX_X86_64__/${SHA_X64}/g" \
             -e "s/__SHA256_LINUX_ARM64__/${SHA_ARM}/g" \
             ../packaging/homebrew/optmem.rb > optmem.rb

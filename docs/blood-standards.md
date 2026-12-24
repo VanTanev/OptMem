@@ -56,7 +56,7 @@ OptMem enforces `blood-lint.json` in CI and local checks:
    Document ownership, lifetime, and return codes on every `extern service` function.
 8. **Keep `mdbr-leaf-ir` inference pure Blood.**
    Parse `model_quantized.onnx` and `model_quantized.onnx_data` directly in Blood and run the 6-layer 384-dim BERT forward pass and WordPiece tokenizer without external shared libraries.
-   This guarantees true static musl Linux binaries, macOS universal2 builds, and single-binary Windows executables.
+   This guarantees true static musl Linux binaries, macOS arm64 builds, and single-binary Windows executables.
 9. **Use `std.crypto.sha1` only for cache sync.**
    The last-record SHA-1 digest in `.search/index.sqlite` detects log replacement and carries no security authority.
    Do not use unaudited Blood crypto or TLS primitives for authentication, encryption, or signing.

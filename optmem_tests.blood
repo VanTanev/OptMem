@@ -290,7 +290,7 @@ test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and corrup
         }
 
         let more: Vec<PendingEntry> = [
-            PendingEntry { date: "2026-12-24", text: "OptMem rewrite targets static musl Linux and macOS universal2" },
+            PendingEntry { date: "2026-12-24", text: "OptMem rewrite targets static musl Linux and macOS arm64" },
         ]
         let id2 = log_append(d, more.view_of())?
         assert(id2 == 2)
