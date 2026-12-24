@@ -19,6 +19,7 @@ import unicodedata
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 OUT = os.path.join(HERE, os.pardir, "wordpiece_unicode.blood")
+REQUIRED_UNICODE = "16.0.0"
 
 
 def to_ranges(cps):
@@ -218,6 +219,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--check", action="store_true")
     args = ap.parse_args()
+    if unicodedata.unidata_version != REQUIRED_UNICODE:
+        sys.exit(
+            f"gen_unicode_bert.py requires Unicode {REQUIRED_UNICODE} (Python 3.14+), "
+            f"got Unicode {unicodedata.unidata_version} (Python {sys.version.split()[0]})"
+        )
     text = build_source()
     old = open(OUT, encoding="utf-8").read() if os.path.exists(OUT) else ""
     if args.check:

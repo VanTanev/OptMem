@@ -18,7 +18,7 @@ It keeps the original append-only fixed-width store format and adds:
 
 ## Install
 
-On Linux (`x86_64` with x86-64-v3/AVX2, `arm64`) or macOS (`universal2`):
+On Linux (`x86_64` with x86-64-v3/AVX2, `arm64`) or macOS (`universal2`, with Intel requiring x86-64-v3/AVX2):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/VanTanev/OptMem/main/install.sh | sh
@@ -118,7 +118,7 @@ To enable hybrid search, place the encoder files under `~/.optmem/models`, set `
 
 `.search/index.sqlite` holds the index.
 A search adds each new memory to the index and checks the SHA-1 digest of the last indexed record to catch a log that was replaced.
-The first hybrid searches on a large store embed the backlog in slices of up to 2 seconds, oldest first.
+The first hybrid searches on a large store embed the backlog in slices of up to 2 seconds, newest first (single-threaded pure-Blood encoding is slower per bulk slice than multi-threaded ONNX Runtime, so embedding newest first ensures recent memories gain dense vectors first).
 Delete `.search/` at any time because the next search rebuilds it.
 
 ## Storage

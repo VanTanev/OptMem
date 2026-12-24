@@ -95,32 +95,51 @@ priv fn apply_ranked(hits: [ScoredHit], weight: f64, step: f64, mut scores: Map<
     }
 }
 
+priv fn dot_i8_simd(mat: [i8], base: u64, qv: [i8], dims: u64) -> i32 {
+    let acc0 = std.simd.i32x8.splat(0)
+    let acc1 = std.simd.i32x8.splat(0)
+    let d: u64 = 0
+    while d + 32 <= dims {
+        let mv0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(mat, base + d))
+        let qv0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(qv, d))
+        acc0 = std.simd.i32x8.wrapping_add(acc0, std.simd.i16x16.madd(mv0, qv0))
+        let mv1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(mat, base + d + 16))
+        let qv1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(qv, d + 16))
+        acc1 = std.simd.i32x8.wrapping_add(acc1, std.simd.i16x16.madd(mv1, qv1))
+        d += 32
+    }
+    std.simd.i32x8.reduce_add(std.simd.i32x8.wrapping_add(acc0, acc1))
+}
+
 priv fn embed_backlog(
     idx: SearchIndex,
     enc: BertEncoder,
-    total: u64,
+    synced_len: u64,
     budget_ns: u64,
 ) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, SqliteNative } fails { AppError, SqliteError } {
     idx.ensure_model_tag(enc.tag)?
-    let start = idx.next_vec_start()?
+    let missing = idx.missing_vec_ids(synced_len)?
+    if missing.len() == 0 {
+        return
+    }
     let t0 = std.sys.Clock.now()
-    while start < total && (std.sys.Clock.now() - t0) < budget_ns {
-        let hi = std.num.min(total, start + EMBED_BATCH)
-        let rows = log_slice(idx.dir, start, hi)?
-        if rows.len() == 0 {
-            break
-        }
-        let ids: Vec<u64> = Vec.with_capacity(rows.len())
-        let flat: Vec<i8> = Vec.with_capacity(rows.len() * BERT_DIMS)
-        for rec in rows {
+    let pos: u64 = 0
+    while pos < missing.len() && (std.sys.Clock.now() - t0) < budget_ns {
+        let hi = std.num.min(missing.len(), pos + EMBED_BATCH)
+        let ids: Vec<u64> = Vec.with_capacity(hi - pos)
+        let flat: Vec<i8> = Vec.with_capacity((hi - pos) * BERT_DIMS)
+        for k in pos..hi {
+            let rec = log_get(idx.dir, missing[k])?
             ids.push(rec.id)
             let vec = enc.embed_one(rec.text)
             for v in vec {
                 flat.push(v)
             }
         }
-        idx.insert_vectors(ids.view_of(), flat.view_of(), BERT_DIMS)?
-        start += rows.len()
+        if ids.len() > 0 {
+            idx.insert_vectors(ids.view_of(), flat.view_of(), BERT_DIMS)?
+        }
+        pos = hi
     }
 }
 
@@ -148,20 +167,7 @@ priv fn dense_scan(
         if skip.contains(id) {
             continue
         }
-        let base = row * BERT_DIMS
-        let acc0 = std.simd.i32x8.splat(0)
-        let acc1 = std.simd.i32x8.splat(0)
-        let d: u64 = 0
-        while d + 32 <= BERT_DIMS {
-            let mv0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(mat, base + d))
-            let qv0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(qv, d))
-            acc0 = std.simd.i32x8.wrapping_add(acc0, std.simd.i16x16.madd(mv0, qv0))
-            let mv1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(mat, base + d + 16))
-            let qv1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(qv, d + 16))
-            acc1 = std.simd.i32x8.wrapping_add(acc1, std.simd.i16x16.madd(mv1, qv1))
-            d += 32
-        }
-        let dot = std.simd.i32x8.reduce_add(std.simd.i32x8.wrapping_add(acc0, acc1))
+        let dot = dot_i8_simd(mat, row * BERT_DIMS, qv, BERT_DIMS)
         if dot > 0 {
             let cos = dot.to_f64() * inv_denom
             cand.push(ScoredHit { id: id, score: cos })
@@ -200,7 +206,7 @@ priv fn run_search_on_index(
     let phrase_parts = std.text.split_whitespace(std.text.lower(terms.cleaned))
     let phrase = std.text.join(phrase_parts, " ")
 
-    let _ = idx.sync()?
+    let synced_len = idx.sync()?
     let scores: Map<u64, f64> = Map.new()
     let bm25_weight = if terms.idents.len() > 0 { 0.6 } else { 0.25 }
     let kw_hits = idx.keywords(terms.words.view_of(), total)?
@@ -234,12 +240,17 @@ priv fn run_search_on_index(
         if load_encoder() is .Some(enc) {
             let dense_ok = try {
                 if backfill && idx.persistent {
-                    embed_backlog(idx, enc, total, EMBED_BUDGET_NS)?
+                    embed_backlog(idx, enc, synced_len, EMBED_BUDGET_NS)?
                 }
                 dense_scan(idx, enc, terms.cleaned, total, skip, mut scores)?
             } catch {
                 AppError { .. } => false,
-                SqliteError { .. } => false,
+                SqliteError { code, message } => {
+                    if code == SQLITE_CORRUPT || code == SQLITE_NOTADB {
+                        fail SqliteError { code: code, message: message }
+                    }
+                    false
+                }
             }
             if dense_ok {
                 engine = SearchEngine.Hybrid

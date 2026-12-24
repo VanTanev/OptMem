@@ -272,6 +272,13 @@ def betterleaks(data):
     cfg = tomllib.loads(data.decode())
     stop = parse_filter(cfg.get("filter", ""))
     assert stop and not stop[0] and not stop[2], "global filter changed shape"
+    # Upstream betterleaks v1.9.0 omits non-capturing parentheses around
+    # `^true|false|null$`, which otherwise matches any secret starting with
+    # `true`, containing `false`, or ending with `null`.
+    global_ignores = [
+        "(?i)^(?:true|false|null)$" if p == "(?i)^true|false|null$" else p
+        for p in stop[1]
+    ]
     rules, dropped = [], []
     for r in cfg["rules"]:
         if (r.get("confidence") != "high" or "regex" not in r
@@ -286,7 +293,7 @@ def betterleaks(data):
             continue
         rules.append((r["id"], sorted({k.lower() for k in r["keywords"]}),
                       blood_re(r["regex"]), r.get("secretGroup", 0), "") + f)
-    return rules, stop[1], dropped
+    return rules, global_ignores, dropped
 
 
 def microsoft(data):

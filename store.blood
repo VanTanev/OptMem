@@ -182,6 +182,20 @@ pub fn pretty_path(p: str) -> str needs { std.sys.Env } {
     norm
 }
 
+priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return false
+    }
+    if st.kind != std.sys.FileKind.File {
+        return false
+    }
+    if std.path.host_flavor() == std.path.PathFlavor.Windows {
+        return true
+    }
+    // POSIX: require at least one execute bit (0o111 = 73).
+    st.mode == 0u16 || (st.mode & 73u16) != 0u16
+}
+
 priv fn find_on_path_no_resolve(cmd: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     let .Some(path_env) = std.sys.Env.var("PATH") else {
         return .None
@@ -191,18 +205,12 @@ priv fn find_on_path_no_resolve(cmd: str) -> Option<str> needs { std.sys.Env, st
             continue
         }
         let cand = abs_path(std.path.join(dir, cmd))
-        let exists = std.sys.Fs.exists(cand) catch {
-            std.sys.IoError { .. } => false
-        }
-        if exists {
+        if is_executable_file(cand) {
             return .Some(cand)
         }
         if std.path.host_flavor() == std.path.PathFlavor.Windows && !std.text.ascii_lower_str(cmd).ends_with(".exe") {
             let cand_exe = "${cand}.exe"
-            let exists_exe = std.sys.Fs.exists(cand_exe) catch {
-                std.sys.IoError { .. } => false
-            }
-            if exists_exe {
+            if is_executable_file(cand_exe) {
                 return .Some(cand_exe)
             }
         }
@@ -750,7 +758,14 @@ pub fn log_append(d: str, items: [PendingEntry]) -> u64 needs { std.sys.Env, std
 }
 
 pub fn tree_get(d: str, me: str, lo: u64, hi: u64) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    if hi <= lo {
+        return .None
+    }
     let size = hi - lo
+    let slot = lo / size
+    if slot > std.u64.MAX / TREE_REC {
+        return .None
+    }
     let p = tree_path(d, size)
     let fd = std.sys.Fs.open(p, std.sys.OpenHow.Read) catch {
         std.sys.IoError { kind, path } => {
@@ -761,7 +776,7 @@ pub fn tree_get(d: str, me: str, lo: u64, hi: u64) -> Option<str> needs { std.sy
         }
     }
     let buf = std.bytes.Bytes.with_capacity(TREE_REC)
-    let offset = (lo / size) * TREE_REC
+    let offset = slot * TREE_REC
     let read_res = try { std.sys.Fs.read_at(fd, offset, TREE_REC, mut buf)? }
     std.sys.Fs.close_quiet(move fd)
     if read_res is .Err(e) {

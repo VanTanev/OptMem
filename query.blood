@@ -267,8 +267,8 @@ priv fn is_numeric_or_opaque_id(sl: str) -> bool {
     if valid_num && before_dot >= 4 && (dot_pos is .None || after_dot >= 1) {
         return true
     }
-    // len >= 16, has digit, has [a-z], no '-' or '_'
-    if sl.len() >= 16 {
+    // len >= 16 chars, has digit, has [a-z], no '-' or '_'
+    if count_chars(sl) >= 16 {
         let has_digit = false
         let has_alpha = false
         let has_dash = false

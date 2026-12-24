@@ -413,7 +413,7 @@ pub fn SearchIndex.keywords(idx: SearchIndex, words: [str], total: u64) -> Vec<S
         quoted.push("\"$esc\"")
     }
     let expr = std.text.join(quoted, " OR ")
-    let st = idx.db.prepare("SELECT rowid, bm25(fts) FROM fts WHERE fts MATCH ? AND rowid>=0 AND rowid<? ORDER BY rank LIMIT 200")?
+    let st = idx.db.prepare("SELECT rowid, bm25(fts) FROM fts WHERE fts MATCH ? AND rowid<? ORDER BY rank LIMIT 200")?
     defer { SqliteStmt.finalize(move st) }
     st.bind_str(1, expr)?
     st.bind_i64(2, total.to_i64())?
@@ -437,7 +437,7 @@ pub fn SearchIndex.literal(idx: SearchIndex, needle: str, total: u64) -> Vec<u64
     if needle.is_empty() || total == 0 {
         return out
     }
-    let st = idx.db.prepare("SELECT rowid FROM fts WHERE rowid>=0 AND rowid<? AND instr(lower(text), ?)>0")?
+    let st = idx.db.prepare("SELECT rowid FROM fts WHERE rowid<? AND instr(lower(text), ?)>0")?
     defer { SqliteStmt.finalize(move st) }
     st.bind_i64(1, total.to_i64())?
     st.bind_str(2, needle)?
@@ -466,24 +466,63 @@ pub fn SearchIndex.ensure_model_tag(idx: SearchIndex, model_tag: str) needs { Sq
     idx.db.exec("COMMIT")?
 }
 
-pub fn SearchIndex.next_vec_start(idx: SearchIndex) -> u64 needs { SqliteNative } fails { SqliteError } {
-    let st = idx.db.prepare("SELECT max(id) FROM vec")?
-    defer { SqliteStmt.finalize(move st) }
-    let rc = st.step()
-    if rc == SQLITE_ROW {
-        if st.col_is_null(0) {
-            return 0
+/// Validates existing vector IDs against `synced_len` (failing `SQLITE_CORRUPT`
+/// on negative or out-of-range IDs) and returns missing IDs newest first.
+pub fn SearchIndex.missing_vec_ids(idx: SearchIndex, synced_len: u64) -> Vec<u64> needs { SqliteNative } fails { SqliteError } {
+    let out: Vec<u64> = []
+    let count: u64 = 0
+    {
+        let st = idx.db.prepare("SELECT count(*), min(id), max(id) FROM vec")?
+        defer { SqliteStmt.finalize(move st) }
+        let rc = st.step()
+        if rc != SQLITE_ROW {
+            fail db_errmsg(idx.db.raw, rc)
         }
-        let max_id = st.col_i64(0)
-        if max_id < 0 {
-            fail SqliteError { code: SQLITE_CORRUPT, message: "negative vector id in search index: $max_id" }
+        let count_raw = st.col_i64(0)
+        if count_raw < 0 {
+            fail SqliteError { code: SQLITE_CORRUPT, message: "negative vector count in search index" }
         }
-        return max_id.to_u64() + 1
+        count = count_raw.to_u64()
+        if count > 0 {
+            if st.col_is_null(1) || st.col_is_null(2) {
+                fail SqliteError { code: SQLITE_CORRUPT, message: "null vector id bounds in non-empty search index" }
+            }
+            let min_id = st.col_i64(1)
+            let max_id = st.col_i64(2)
+            if min_id < 0 || max_id < 0 || max_id.to_u64() >= synced_len || count > synced_len {
+                fail SqliteError {
+                    code: SQLITE_CORRUPT,
+                    message: "corrupt vector id range in search index: count=$count min=$min_id max=$max_id synced=$synced_len",
+                }
+            }
+        }
     }
-    if rc == SQLITE_DONE {
-        return 0
+    if synced_len == 0 || count == synced_len {
+        return out
     }
-    fail db_errmsg(idx.db.raw, rc)
+    let present: Set<u64> = Set.new()
+    if count > 0 {
+        let st_ids = idx.db.prepare("SELECT id FROM vec")?
+        defer { SqliteStmt.finalize(move st_ids) }
+        while true {
+            let rc = st_ids.step()
+            if rc == SQLITE_ROW {
+                present.insert(checked_rowid(st_ids.col_i64(0), synced_len)?)
+            } else if rc == SQLITE_DONE {
+                break
+            } else {
+                fail db_errmsg(idx.db.raw, rc)
+            }
+        }
+    }
+    let id = synced_len
+    while id > 0 {
+        id -= 1
+        if !present.contains(id) {
+            out.push(id)
+        }
+    }
+    out
 }
 
 pub fn SearchIndex.insert_vectors(idx: SearchIndex, ids: [u64], vecs: [i8], dims: u64) needs { SqliteNative } fails { SqliteError } {
@@ -520,7 +559,7 @@ pub fn SearchIndex.load_vectors(idx: SearchIndex, total: u64, dims: u64) -> Vect
     if total == 0 {
         return VectorTable { ids: ids, data: data }
     }
-    let st = idx.db.prepare("SELECT id, v FROM vec WHERE id>=0 AND id<? ORDER BY id")?
+    let st = idx.db.prepare("SELECT id, v FROM vec WHERE id<? ORDER BY id")?
     defer { SqliteStmt.finalize(move st) }
     st.bind_i64(1, total.to_i64())?
     while true {

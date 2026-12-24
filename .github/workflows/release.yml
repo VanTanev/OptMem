@@ -1,6 +1,7 @@
 name: Release
 
 on:
+  pull_request:
   push:
     tags:
       - "v*"
@@ -11,8 +12,12 @@ on:
         required: true
         type: string
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
-  contents: write
+  contents: read
 
 env:
   BLOOD_VERSION: "0.0.21"
@@ -85,9 +90,13 @@ jobs:
           blood build --release --target aarch64-apple-darwin -o dist/memo-arm64
           blood build --release --target x86_64-apple-darwin -o dist/memo-x86_64
           lipo -create -output dist/memo dist/memo-arm64 dist/memo-x86_64
-          chmod +x dist/memo
+          chmod +x dist/memo dist/memo-x86_64
           file dist/memo
           python3 test.py --bin dist/memo
+          if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            softwareupdate --install-rosetta --agree-to-license
+          fi
+          python3 test.py --bin dist/memo-x86_64
           tar -C dist -czf "dist/optmem-macos-universal.tar.gz" memo
       - uses: actions/upload-artifact@v4
         with:
@@ -104,7 +113,7 @@ jobs:
       - name: Install Blood
         run: |
           Invoke-WebRequest -Uri "https://raw.githubusercontent.com/anomalyco/blood/$env:BLOOD_COMMIT/tools/install/install.ps1" -OutFile install-blood.ps1
-          pwsh -File install-blood.ps1 -Version $env:BLOOD_VERSION
+          pwsh -File install-blood.ps1 -Version $env:BLOOD_VERSION -NoPathUpdate
           "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
       - name: Build Windows x86_64 binary
         run: |
@@ -120,11 +129,14 @@ jobs:
           path: dist/optmem-windows-x86_64.zip
 
   publish:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     needs:
       - build-linux-x86_64
       - build-linux-arm64
       - build-macos-universal
       - build-windows-x86_64
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

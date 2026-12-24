@@ -461,7 +461,7 @@ priv fn cmd_nap(d: str, me: str, cfg: Config, args: [str]) needs { std.sys.Env, 
             return
         }
         if blk != first {
-            if tree_get(d, me, blk.lo, blk.hi)? is .Some(_) {
+            if blk.hi <= total && (tree_get(d, me, blk.lo, blk.hi)? is .Some(_)) {
                 write_stdout_line("${blk.lo}-${blk.hi - 1} is already settled.")?
             } else {
                 fail AppError {

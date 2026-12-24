@@ -18,11 +18,12 @@ Use this guide when changing storage, locking, credential detection, query parsi
    Any regex compile failure or backtracking budget exhaustion refuses the write rather than silently accepting a potential secret.
 4. **Disposable search cache and non-blocking wake.**
    `.search/index.sqlite` syncs incrementally from `LOG.txt` by record count and last-record SHA-1 digest, re-reading `log_len` inside `BEGIN IMMEDIATE`.
-   Corrupt cache files trigger deletion and rebuild, and negative or out-of-range rowids are rejected as corruption.
+   Corrupt cache files, including negative FTS/vector rowids or out-of-range vector IDs, fail with `SQLITE_CORRUPT`, trigger deletion of `.search/index.sqlite`, and fall back to `:memory:` for the current call so the next call rebuilds cleanly.
    Read-only or locked cache directories fall back to `:memory:`.
    Missing or malformed ONNX model files fall back cleanly to SQLite FTS5 keyword search, and search errors never prevent `memo wake` from waking a session.
 5. **WordPiece and BERT numerical parity.**
-   Pure-Blood WordPiece tokenization (`wordpiece.blood` + `wordpiece_unicode.blood`) preserves `added_tokens`, applies Unicode 16 NFD accent stripping (including algorithmic Hangul Jamo decomposition), strips `Cc` and `Cf` controls, splits on Unicode `P*` punctuation, and truncates at 126 content tokens.
+   Pure-Blood WordPiece tokenization (`wordpiece.blood` + `wordpiece_unicode.blood`) preserves `added_tokens`, applies Unicode 16.0.0 NFD accent stripping (including algorithmic Hangul Jamo decomposition), strips `Cc` and `Cf` controls, splits on Unicode `P*` punctuation, and truncates at 126 content tokens.
+   It tracks HuggingFace `tokenizers` closely on multilingual text, with minor differences on rare characters whose Unicode category differs across Unicode versions.
    Pure-Blood 6-layer 384-dim BERT embeddings (`bert.blood`, model tag `mdbr-leaf-ir-blood-v1:<size>`) use exact `i32` `MatMulInteger` accumulation via `std.simd.i16x16.madd`, matching Python `onnxruntime` within `>= 0.99` cosine similarity on x86-64 AVX2 (where ORT's own `vpmaddubsw` saturation shifts embeddings by ~0.005 cosine between optimization levels).
 6. **Zero leaked SQLite handles.**
    Every `SqliteDb`, `SqliteStmt`, and `SearchIndex` handle is `linear` and consumed via `defer` or explicit close on every normal and error exit path.
@@ -30,9 +31,9 @@ Use this guide when changing storage, locking, credential detection, query parsi
 ## Verification layers
 
 - **Contracts (`requires` and `ensures`)** guard dyadic cover bounds and record padding alignment.
-- **Native Blood tests (`optmem_tests.blood`, run via `blood test`)** verify cover tiling, compiling all 352 generated credential regexes in `pkg/regex`, URL credential password filtering, multibyte query parsing, `WordPiece` normalization/added-tokens/NFD/Hangul/truncation, ONNX protobuf `u64.MAX` overflow rejection, `dyn_quantize_u8` and `layer_norm_inplace` kernels, partial-record repair, SQLite FTS5 sync/rebuild, `:memory:` fallback, and negative rowid protection.
-- **Black-box CLI suite (`python3 test.py --bin target/memo`)** drives the compiled executable across every subcommand, error message, config knob, paging boundary, Antigravity handoff, concurrent 16-process locking stress, corrupt/read-only cache, symlinked `PATH` tool path, stdout write failure exit status, multibyte stdin truncation, and real-model hybrid search when `OPTMEM_MODELS` is set.
-- **Generator checks** (`python3 tools/gen_credentials.py --check` and `python3 tools/gen_unicode_bert.py --check`) verify both generated Blood files match their pinned upstream definitions.
+- **Native Blood tests (`optmem_tests.blood`, run via `blood test`)** verify cover tiling, compiling all 352 generated credential regexes in `pkg/regex`, URL credential password filtering (including anchored `true|false|null` placeholders), multibyte query parsing, `WordPiece` normalization/added-tokens/NFD/Hangul/truncation, ONNX protobuf `u64.MAX` overflow rejection, `dyn_quantize_u8`, `layer_norm_inplace`, `matmul_q8` SIMD vs scalar reference, `dot_i8_simd` SIMD vs scalar reference, partial-record repair, SQLite FTS5 sync/rebuild, `:memory:` fallback, and corrupt FTS/vector rowid rejection and cache deletion.
+- **Black-box CLI suite (`python3 test.py --bin target/memo`)** drives the compiled executable across every subcommand, error message, config knob, paging boundary, Antigravity handoff, concurrent 16-process locking stress, corrupt/read-only cache, symlinked `PATH` tool path (skipping directories and non-executable files), stdout write failure exit status, multibyte stdin truncation, and real-model hybrid search when `OPTMEM_MODELS` is set.
+- **Generator checks** (`python3 tools/gen_credentials.py --check` and `python3 tools/gen_unicode_bert.py --check`) verify both generated Blood files match their pinned upstream definitions (`gen_unicode_bert.py` pins Unicode `16.0.0`, requiring Python 3.14+).
 
 ## Running checks
 

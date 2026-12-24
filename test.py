@@ -494,8 +494,12 @@ check(r.stdout.count("\n") == 1 and "#%d " % N in r.stdout,
 check(run("zoom", "3-9").returncode == 1, "zoom accepted non-block")
 check(run("zoom", "9-3").returncode == 1, "zoom accepted backwards range")
 check(run("zoom").returncode == 1, "zoom with no id must fail")
-check(run("zoom", "1048576-2097151").returncode == 1, "zoom past end should fail")
-check(run("zoom", "0-18446744073709551615").returncode == 1, "zoom u64.MAX must fail cleanly, not trap")
+r = run("zoom", "1048576-2097151")
+check(r.returncode == 1 and "beyond the memory" in r.stderr and "wake" in r.stderr,
+      "zoom past end error wrong: " + r.stderr)
+r = run("zoom", "0-18446744073709551615")
+check(r.returncode == 1 and "is not a block" in r.stderr,
+      "zoom u64.MAX must fail cleanly, not trap: " + r.stderr)
 
 # forget and rebuild
 def treesize(root):
@@ -520,6 +524,8 @@ check(r.returncode == 0 and "already settled" in r.stdout and treesize(df) == mi
       "resubmitting settled block failed: " + r.stdout + r.stderr)
 r = run("nap", "0-63", "out of order", store=df)
 check(r.returncode == 1 and "Wrong block" in r.stderr, "out-of-order block accepted")
+r = run("nap", "9223372036854775808-9223372036854775809", "huge aligned id", store=df)
+check(r.returncode == 1 and "Wrong block" in r.stderr, "huge aligned nap block trapped or accepted: " + r.stderr)
 z = run("zoom", "0-31", store=df).stdout
 check("#16-31 not compressed yet" in z, "zoom hid missing summary: " + z)
 n_rebuilt = 0
@@ -1088,30 +1094,50 @@ with open(os.path.join(dreg, "year0.txt"), "w", encoding="utf-8") as f:
     f.write("0000-01-01 impossible year zero\n")
 r = run("import", os.path.join(dreg, "year0.txt"), store=dreg)
 check(r.returncode == 1 and "not a real date" in r.stderr, "import accepted year 0000: " + r.stderr)
-# Relative MEMORY_DIR prints absolute path in `init`
+# Helper matching Blood's pretty_path() for comparing displayed paths even when TMPDIR is under $HOME
+def expected_pretty(path_str):
+    norm = os.path.normpath(path_str).replace("\\", "/")
+    home = os.path.expanduser("~").replace("\\", "/").rstrip("/")
+    if home and norm.startswith(home + "/"):
+        return "~" + norm[len(home):]
+    return norm
+
+# Relative MEMORY_DIR prints resolved absolute (or ~/...) path in `init`
 rel_parent = tempfile.mkdtemp(prefix="optmem-rel-")
 r_rel = subprocess.run(memo + ["init"], cwd=rel_parent, capture_output=True, text=True, encoding="utf-8",
                        env=make_env(store="relmem"))
-expected_abs = os.path.join(rel_parent, "relmem").replace("\\", "/")
-check(r_rel.returncode == 0 and (expected_abs in r_rel.stdout or "~/.optmem" in r_rel.stdout),
-      "relative MEMORY_DIR did not print absolute path:\n" + r_rel.stdout)
+expected_rel = expected_pretty(os.path.join(rel_parent, "relmem"))
+check(r_rel.returncode == 0 and expected_rel in r_rel.stdout,
+      "relative MEMORY_DIR did not print resolved path (%s):\n%s" % (expected_rel, r_rel.stdout))
 shutil.rmtree(rel_parent)
 # POSIX-only checks: /dev/full stdout failure exits non-zero; PATH symlink preserves symlink spelling
+# and skips earlier directories or non-executable files named `memo`.
 if os.name != "nt":
     if os.path.exists("/dev/full"):
         with open("/dev/full", "wb") as full_f:
             r_full = subprocess.run(memo + ["wake"], stdout=full_f, stderr=subprocess.PIPE,
                                     text=True, encoding="utf-8", env=make_env(store=dreg))
         check(r_full.returncode == 1, "wake to /dev/full must exit 1, got %d" % r_full.returncode)
-    sym_dir = tempfile.mkdtemp(prefix="optmem-sym-")
+    sym_root = tempfile.mkdtemp(prefix="optmem-sym-")
+    decoy_dir_parent = os.path.join(sym_root, "p1")
+    os.makedirs(os.path.join(decoy_dir_parent, "memo"))
+    decoy_file_parent = os.path.join(sym_root, "p2")
+    os.makedirs(decoy_file_parent)
+    decoy_file = os.path.join(decoy_file_parent, "memo")
+    with open(decoy_file, "w", encoding="utf-8") as f:
+        f.write("not executable\n")
+    os.chmod(decoy_file, 0o644)
+    sym_dir = os.path.join(sym_root, "p3")
+    os.makedirs(sym_dir)
     sym_bin = os.path.join(sym_dir, "memo")
     os.symlink(MEMO_BIN, sym_bin)
     sym_env = make_env(store=dreg)
-    sym_env["PATH"] = sym_dir + os.pathsep + sym_env.get("PATH", "")
+    sym_env["PATH"] = os.pathsep.join([decoy_dir_parent, decoy_file_parent, sym_dir, sym_env.get("PATH", "")])
     r_sym = subprocess.run(["memo", "init"], capture_output=True, text=True, encoding="utf-8", env=sym_env)
-    check(r_sym.returncode == 0 and sym_bin in r_sym.stdout,
-          "PATH symlink did not keep symlink spelling in init:\n" + r_sym.stdout)
-    shutil.rmtree(sym_dir)
+    expected_sym = expected_pretty(sym_bin)
+    check(r_sym.returncode == 0 and expected_sym in r_sym.stdout,
+          "PATH symlink did not keep symlink spelling (%s) in init:\n%s" % (expected_sym, r_sym.stdout))
+    shutil.rmtree(sym_root)
 shutil.rmtree(dreg)
 
 shutil.rmtree(du)

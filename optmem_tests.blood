@@ -58,12 +58,19 @@ test "all generated credential patterns compile cleanly in pkg/regex" {
     }
 }
 
-test "credential scanner catches URL password with single-letter username" {
+test "credential scanner catches URL password with single-letter username and anchored placeholders" {
     // Regression: username group must not bypass CREDENTIAL_IGNORE
     assert(has_credential("db at postgres://a:s3cr3tP4ss!@db.internal:5432/app")?)
     assert(!has_credential("db at postgres://a:a@localhost:5432/app")?)
     assert(!has_credential("db at postgres://a:REDACTED@localhost:5432/app")?)
     assert(!has_credential("db at postgres://postgres:postgres@localhost:5432/app")?)
+    // Regression: global `(?i)^(?:true|false|null)$` must only ignore exact literals
+    assert(has_credential("db at postgres://a:trueS3cr3tP4ss!@db.internal:5432/app")?)
+    assert(has_credential("db at postgres://a:myfalseP4ss!@db.internal:5432/app")?)
+    assert(has_credential("db at postgres://a:s3cr3tP4ssnull@db.internal:5432/app")?)
+    assert(!has_credential("db at postgres://a:true@localhost:5432/app")?)
+    assert(!has_credential("db at postgres://a:false@localhost:5432/app")?)
+    assert(!has_credential("db at postgres://a:null@localhost:5432/app")?)
 }
 
 test "query parser handles multibyte h-queries and character lengths" {
@@ -77,6 +84,9 @@ test "query parser handles multibyte h-queries and character lengths" {
     assert(!t3.words.contains("в"))
     assert(!t3.words.contains("и"))
     assert(t3.words.contains("диска"))
+    // Non-ASCII URL path segment with 11 chars (20 bytes) must not be treated as a >=16-char opaque ID
+    let t3b = search_terms("https://example.com/a1настройка")
+    assert(t3b.words.contains("a1настройка"))
     // URL normalization
     let t4 = search_terms("check https://www.github.com/VanTanev/OptMem/pull/14 please")
     assert(t4.idents.contains("github.com"))
@@ -152,7 +162,7 @@ test "wordpiece handles added tokens, NFD accents, Hangul Jamo, symbols, and tru
     assert(bert_ids.len() == 128 && bert_ids[0] == 101u32 && bert_ids[127] == 102u32)
 }
 
-test "bert ONNX parser rejects u64.MAX length varint without trapping and quantizer/layernorm run cleanly" {
+test "bert ONNX parser rejects u64.MAX length varint and SIMD/quant/layernorm match scalar math" {
     // Crafted ModelProto: field 7 (graph), wire type 2 (len-delimited), varint = u64.MAX
     let bad_proto: [u8; 11] = [
         0x3Au8,
@@ -161,14 +171,19 @@ test "bert ONNX parser rejects u64.MAX length varint without trapping and quanti
     let res = try { parse_onnx_initializers(bad_proto)? }
     assert(res.is_err())
 
-    // DynamicQuantizeLinear + LayerNorm numerical sanity
+    // DynamicQuantizeLinear exact known values on [-1.0, 0.0, 1.55] -> scale = 2.55/255 = 0.01, zp = 100
+    let q_in: Vec<f32> = [-1.0, 0.0, 1.55]
+    let q_out: Vec<u8> = []
+    let (sc, zp) = dyn_quantize_u8(q_in.view_of(), mut q_out)
+    assert(std.f32.abs(sc - 0.01) < 1.0e-5)
+    assert(zp == 100)
+    assert(q_out.len() == 3 && q_out[0] == 0u8 && q_out[1] == 100u8 && q_out[2] == 255u8)
+
+    // LayerNorm mean ~ 0, variance ~ 1, and exact symmetric ramp endpoints
     let x: Vec<f32> = Vec.with_capacity(BERT_HIDDEN)
     for d in 0..BERT_HIDDEN {
-        x.push((d.to_f32() - 192.0) * 0.01)
+        x.push((d.to_f32() - 191.5) * 0.01)
     }
-    let q: Vec<u8> = []
-    let (sc, zp) = dyn_quantize_u8(x.view_of(), mut q)
-    assert(q.len() == BERT_HIDDEN && sc > 0.0 && zp >= 0 && zp <= 255)
     let w: Vec<f32> = Vec.with_capacity(BERT_HIDDEN)
     let b: Vec<f32> = Vec.with_capacity(BERT_HIDDEN)
     for _ in 0..BERT_HIDDEN {
@@ -177,13 +192,82 @@ test "bert ONNX parser rejects u64.MAX length varint without trapping and quanti
     }
     layer_norm_inplace(mut x, 1, LayerNormParams { weight: w, bias: b })
     let sum: f32 = 0.0
+    let sq_sum: f32 = 0.0
     for v in x {
         sum += v
+        sq_sum += v * v
     }
+    let variance = sq_sum / BERT_HIDDEN.to_f32()
     assert(std.f32.abs(sum) < 1.0e-3)
+    assert(std.f32.abs(variance - 1.0) < 1.0e-3)
+    assert(x[0] < -1.72 && x[0] > -1.74)
+    assert(x[BERT_HIDDEN - 1] > 1.72 && x[BERT_HIDDEN - 1] < 1.74)
+
+    // SIMD matmul_q8 vs exact scalar reference across 5 tokens (covers 4-token tile AND 1-token tail)
+    let seq_len: u64 = 5
+    let k_dim: u64 = 32
+    let n_dim: u64 = 6
+    let xq: Vec<u8> = Vec.with_capacity(seq_len * k_dim)
+    for i in 0..(seq_len * k_dim) {
+        xq.push(((i * 37 + 13) % 251).to_u8())
+    }
+    let wt: Vec<i8> = Vec.with_capacity(n_dim * k_dim)
+    let csum: Vec<i32> = Vec.with_capacity(n_dim)
+    let w_scale: Vec<f32> = Vec.with_capacity(n_dim)
+    let bias: Vec<f32> = Vec.with_capacity(n_dim)
+    for j in 0..n_dim {
+        let cs: i32 = 0
+        for k in 0..k_dim {
+            let v: i32 = (((j * 19 + k * 29 + 7) % 201).to_i32()) - 100
+            let vi8 = v.to_i8()
+            wt.push(vi8)
+            cs += vi8.to_i32()
+        }
+        csum.push(cs)
+        w_scale.push(0.02 + j.to_f32() * 0.005)
+        bias.push(-0.5 + j.to_f32() * 0.25)
+    }
+    let x_scale: f32 = 0.015
+    let x_zp: i32 = 117
+    let lin = LinearQ8 {
+        in_dim: k_dim,
+        out_dim: n_dim,
+        weights_t: wt,
+        col_sum: csum,
+        scale: w_scale,
+        bias: bias,
+    }
+    let simd_out: Vec<f32> = []
+    matmul_q8(xq.view_of(), x_scale, x_zp, seq_len, lin, mut simd_out)
+    assert(simd_out.len() == seq_len * n_dim)
+    for t in 0..seq_len {
+        for j in 0..n_dim {
+            let acc: i32 = 0
+            for k in 0..k_dim {
+                let xv = xq[t * k_dim + k].to_i32() - x_zp
+                let wv = lin.weights_t[j * k_dim + k].to_i32()
+                acc += xv * wv
+            }
+            let expected = acc.to_f32() * (x_scale * lin.scale[j]) + lin.bias[j]
+            assert(std.f32.abs(simd_out[t * n_dim + j] - expected) < 1.0e-4)
+        }
+    }
+
+    // SIMD int8 dense dot product vs exact scalar reference
+    let dmat: Vec<i8> = Vec.with_capacity(64)
+    let dqv: Vec<i8> = Vec.with_capacity(64)
+    let expected_dot: i32 = 0
+    for d in 0..64 {
+        let a = (((d * 41 + 5) % 255).to_i32() - 127).to_i8()
+        let c = (((d * 53 + 11) % 255).to_i32() - 127).to_i8()
+        dmat.push(a)
+        dqv.push(c)
+        expected_dot += a.to_i32() * c.to_i32()
+    }
+    assert(dot_i8_simd(dmat.view_of(), 0, dqv.view_of(), 64) == expected_dot)
 }
 
-test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and negative rowid guard" {
+test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and corrupt rowid handling" {
     provide { std.sys.Host, SqliteNative } {
         let tmp = std.r#test.TempDir.with_prefix("optmem-test-")?
         defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
@@ -212,7 +296,8 @@ test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and negati
         assert(id2 == 2)
         assert(log_len(d)? == 3)
 
-        // Persistent SQLite FTS5 sync, keyword query, and negative rowid corruption safety
+        // Persistent SQLite FTS5 sync, newest-first missing_vec_ids, and corrupt rowid detection
+        let db_path = std.path.join(std.path.join(d, SEARCH_DIR), "index.sqlite")
         {
             let idx = SearchIndex.open(d, false)?
             defer { SearchIndex.close(move idx) }
@@ -220,14 +305,35 @@ test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and negati
             assert(idx.sync()? == 3)
             let kw = idx.keywords(["pgbouncer"], 3)?
             assert(kw.len() == 1 && kw[0].id == 0)
-            // Inject a corrupt negative rowid directly and confirm queries ignore/refuse it safely
+
+            // missing_vec_ids returns newest-first [2, 1, 0]
+            let miss = idx.missing_vec_ids(3)?
+            assert(miss.len() == 3 && miss[0] == 2 && miss[1] == 1 && miss[2] == 0)
+
+            // Inject out-of-range vector ID (>= synced_len) and confirm SQLITE_CORRUPT
+            idx.db.exec("INSERT INTO vec(id, v) VALUES (99, X'00')")?
+            let bad_hi = try { idx.missing_vec_ids(3)? }
+            assert(bad_hi.is_err())
+            idx.db.exec("DELETE FROM vec")?
+
+            // Inject negative vector ID and confirm SQLITE_CORRUPT
+            idx.db.exec("INSERT INTO vec(id, v) VALUES (-1, X'00')")?
+            let bad_neg_vec = try { idx.missing_vec_ids(3)? }
+            assert(bad_neg_vec.is_err())
+            idx.db.exec("DELETE FROM vec")?
+
+            // Inject corrupt negative FTS rowid and confirm checked_rowid rejects it as SQLITE_CORRUPT
             idx.db.exec("INSERT INTO fts(rowid, text) VALUES (-1, 'poison pgbouncer row')")?
-            let kw2 = idx.keywords(["pgbouncer"], 3)?
-            assert(kw2.len() == 1 && kw2[0].id == 0)
+            let bad_fts = try { idx.keywords(["pgbouncer"], 3)? }
+            assert(bad_fts.is_err())
         }
 
+        // search_memories deletes the poisoned index.sqlite and falls back cleanly to :memory:
+        let sr = search_memories(d, "pgbouncer", 3, 5, Set.new(), false)?
+        assert(sr.hits.len() == 1 && sr.hits[0].id == 0)
+        assert(!std.sys.Fs.exists(db_path)?)
+
         // Corrupt cache file triggers automatic rebuild
-        let db_path = std.path.join(std.path.join(d, SEARCH_DIR), "index.sqlite")
         std.sys.Fs.write(db_path, std.bytes.of_str("not a sqlite database at all"))?
         {
             let idx2 = SearchIndex.open(d, false)?
