@@ -480,14 +480,13 @@ pub fn validate_knob(k: str, v: str, where_prefix: str) -> u64 fails { AppError 
 pub fn read_overrides(d: str) -> Map<str, u64> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let out: Map<str, u64> = Map.new()
     let p = config_path(d)
-    let exists = std.sys.Fs.exists(p) catch {
-        std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
-    }
-    if !exists {
-        return out
-    }
     let content = std.sys.Fs.read_text(p) catch {
-        std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, p),
+        std.sys.IoError { kind, path } => {
+            if kind == std.sys.IoKind.NotFound {
+                return out
+            }
+            fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
+        }
         std.Malformed { .. } => fail AppError { message: "${pretty_path(p)} is not UTF-8 text." },
     }
     let pretty_p = pretty_path(p)
@@ -554,6 +553,35 @@ priv fn config_line(over: Map<str, u64>, k: str, default_val: u64, what: str) ->
     "$prefix$k_col = $v_col # $what"
 }
 
+/// Resolves symlink chains (including dangling symlinks) so atomic writes update
+/// or create the link target instead of replacing the symlink with a regular file.
+priv fn resolve_write_target(p: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.resolve(p)) is .Ok(resolved) {
+        return resolved
+    }
+    let cur = p.clone()
+    for _ in 0..16 {
+        let st = std.sys.Fs.stat(cur) catch {
+            std.sys.IoError { .. } => break
+        }
+        if st.kind != std.sys.FileKind.Symlink {
+            break
+        }
+        let link = std.sys.Fs.read_link(cur) catch {
+            std.sys.IoError { .. } => break
+        }
+        if std.path.is_abs(link) {
+            cur = std.path.normalize(link)
+        } else {
+            let par = std.path.parent(cur) catch {
+                NotFound { .. } => "."
+            }
+            cur = std.path.normalize(std.path.join(par, link))
+        }
+    }
+    cur
+}
+
 pub fn write_config(d: str, me: str, over: Map<str, u64>) needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let lines: Vec<str> = [
         "# OptMem sizes for this memory. A commented line means: follow the",
@@ -568,10 +596,7 @@ pub fn write_config(d: str, me: str, over: Map<str, u64>) needs { std.sys.Env, s
     ]
     let body = "${std.text.join(lines, "\n")}\n"
     let p = config_path(d)
-    // Follow symlinks so atomic write updates the target instead of replacing a symlinked config.
-    let target = std.sys.Fs.resolve(p) catch {
-        std.sys.IoError { .. } => p.clone()
-    }
+    let target = resolve_write_target(p)
     std.sys.Fs.write(target, std.bytes.of_str(body)) catch {
         std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
     }

@@ -1158,6 +1158,14 @@ if os.name != "nt":
     r_sl_cfg = run("config", "WAKE_LINES=99", store=link_store)
     check(r_sl_cfg.returncode == 0 and os.path.islink(cfg_link) and "99" in open(real_cfg, encoding="utf-8").read(),
           "config replaced symlink instead of updating target:\n" + r_sl_cfg.stdout + r_sl_cfg.stderr)
+    # Dangling config symlink: wake works with defaults, and config/init creates the target while keeping the link
+    os.remove(real_cfg)
+    r_dangling_wake = run("wake", store=link_store)
+    check(r_dangling_wake.returncode == 0 and "You are awake." in r_dangling_wake.stdout,
+          "dangling config symlink broke wake:\n" + r_dangling_wake.stdout + r_dangling_wake.stderr)
+    r_dangling_cfg = run("config", "WAKE_LINES=77", store=link_store)
+    check(r_dangling_cfg.returncode == 0 and os.path.islink(cfg_link) and "77" in open(real_cfg, encoding="utf-8").read(),
+          "dangling config symlink did not create target cleanly:\n" + r_dangling_cfg.stdout + r_dangling_cfg.stderr)
     check(run("note", "first symlinked memory entry", store=link_store).returncode == 0, "symlink note 0 failed")
     check(run("note", "second symlinked memory entry", store=link_store).returncode == 0, "symlink note 1 failed")
     # Append a partial crash tail to the target log and confirm next note repairs only the tail, preserving #0 and #1

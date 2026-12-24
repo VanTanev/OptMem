@@ -12,7 +12,7 @@ pub const SQLITE_NULL_TYPE: i32 = 5
 /// `SqliteStmt`) and released via `close` / `finalize`. Slices borrow only for the duration of
 /// the call; text and blob bindings use `SQLITE_TRANSIENT`.
 pub shareable extern service SqliteNative {
-    /// Opens or creates SQLite DB at UTF-8 `path`, sets 30s busy timeout, writes non-zero handle to `out_db`; returns SQLite rc.
+    /// Opens or creates SQLite DB at UTF-8 `path`, sets 2s busy timeout, writes non-zero handle to `out_db`; returns SQLite rc.
     fn open(path: [u8], mut out_db: u64) -> i32 = "om_sqlite_open";
     /// Closes `db` via `sqlite3_close_v2` (consumes handle); returns SQLite rc.
     fn close(db: u64) -> i32 = "om_sqlite_close";
@@ -357,7 +357,7 @@ pub fn SearchIndex.sync(idx: SearchIndex) -> u64 needs { std.sys.Env, std.sys.Fs
     // newer note cannot make `have > n` look like a shrunken log.
     let cur_len = log_len(idx.dir)?
     let have = parse_meta_n(idx.meta("n")?)?
-    let need_rebuild = have > cur_len
+    let need_rebuild = have == 0 || have > cur_len
     if !need_rebuild && have > 0 {
         let have_digest = idx.meta("digest")? ?? ""
         if have_digest != record_digest(idx.dir, have - 1)? {

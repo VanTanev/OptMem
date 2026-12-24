@@ -108,7 +108,7 @@ jobs:
             -e "s/__SHA256_LINUX_X86_64__/${SHA_MAC}/g" \
             -e "s/__SHA256_LINUX_ARM64__/${SHA_MAC}/g" \
             packaging/homebrew/optmem.rb > "$FORMULA_PATH"
-          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_FROM_API=1 brew install --formula local/optmem/optmem
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install --formula local/optmem/optmem
           HOMEBREW_NO_AUTO_UPDATE=1 brew test local/optmem/optmem
           brew uninstall optmem
           brew untap local/optmem

@@ -310,8 +310,17 @@ priv fn cmd_init(d: str, me: str, args: [str]) needs { std.sys.Env, std.sys.Fs, 
     }
     std.sys.Fs.close_quiet(move fd)
     let cp = config_path(d)
-    let has_cfg = std.sys.Fs.exists(cp) catch {
-        std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, cp)
+    let has_cfg = try {
+        let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cp))?
+        true
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind == std.sys.IoKind.NotFound {
+                false
+            } else {
+                fail io_app_error(std.sys.IoError { kind: kind, path: path }, cp)
+            }
+        }
     }
     if !has_cfg {
         let empty: Map<str, u64> = Map.new()
