@@ -1,6 +1,8 @@
 # Windows support
 
-OptMem ships as a single native `memo.exe` binary for Windows `x86_64` (x86-64-v3/AVX2), with no Python or ONNX Runtime installation required.
+The prebuilt Windows `x86_64` binary is unsigned and requires an `x86-64-v3` CPU.
+AVX2 alone is insufficient.
+You can run `memo.exe` without Python or ONNX Runtime.
 
 ## Install and usage
 
@@ -9,6 +11,8 @@ Download `optmem-windows-x86_64.zip` from GitHub Releases, verify its SHA-256 ag
 ```bat
 %USERPROFILE%\.optmem\memo.exe init
 ```
+
+If Windows reports a missing `VCRUNTIME140.dll`, install the [Microsoft Visual C++ x64 runtime](https://aka.ms/vc14/vc_redist.x64.exe).
 
 Cross-process locking uses Blood's `std.sys.Fs.with_lock` (`LockFileEx` on Windows).
 The SQLite FTS5 cache and pure-Blood BERT encoder are compiled into `memo.exe`.

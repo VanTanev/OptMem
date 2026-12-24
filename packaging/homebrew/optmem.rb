@@ -33,6 +33,7 @@ class Optmem < Formula
 
   def install
     bin.install "memo"
+    doc.install "third-party"
   end
 
   def caveats
@@ -43,6 +44,9 @@ class Optmem < Formula
   end
 
   test do
+    %w[LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt NOTICES.txt].each do |notice|
+      assert_predicate doc/"third-party"/notice, :size?
+    end
     ENV["MEMORY_DIR"] = (testpath/"memory").to_s
     assert_match "Created", shell_output("#{bin}/memo init")
     assert_match "You are awake.", shell_output("#{bin}/memo wake")

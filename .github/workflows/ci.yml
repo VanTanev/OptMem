@@ -10,15 +10,20 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 env:
   BLOOD_VERSION: "0.0.22"
-  BLOOD_COMMIT: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
 
 jobs:
   linux:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
@@ -34,15 +39,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang lld musl-dev musl-tools
 
-      - name: Install Blood ${{ env.BLOOD_VERSION }}
-        run: |
-          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/${BLOOD_COMMIT}/tools/install/install.sh" | sh -s -- --version "${BLOOD_VERSION}"
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install Blood
+        run: sh .github/scripts/install-blood.sh linux-x86_64 f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
 
       - name: Verify Blood checks, lint, and tests
         run: |
           blood --version
           blood pkg fetch
+          git diff --exit-code -- package.lock
           blood load .
           blood check --all-errors
           blood lint main.blood cover.blood store.blood credentials.blood credentials_generated.blood query.blood sqlite.blood wordpiece.blood wordpiece_unicode.blood bert.blood search.blood optmem_tests.blood

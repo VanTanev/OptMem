@@ -168,6 +168,23 @@ check(ghost.returncode == 1 and "No memory at" in ghost.stderr,
       "a missing MEMORY_DIR was created instead of reported")
 check(not os.path.exists(d + "-typo"), "a missing MEMORY_DIR was created")
 
+with tempfile.TemporaryDirectory() as parent:
+    store = os.path.join(parent, "optmem path é")
+    entry = "lavender grows beside the gate"
+    r = run("init", store=store)
+    check(r.returncode == 0 and os.path.isfile(os.path.join(store, "config")),
+          "init failed in Unicode MEMORY_DIR: " + r.stdout + r.stderr)
+    r = run("note", entry, store=store)
+    check(r.returncode == 0 and os.path.isfile(os.path.join(store, "LOG.txt")),
+          "note failed in Unicode MEMORY_DIR: " + r.stdout + r.stderr)
+    r = run("wake", store=store)
+    check(r.returncode == 0 and entry in r.stdout,
+          "wake failed in Unicode MEMORY_DIR: " + r.stdout + r.stderr)
+    r = run("recall", "lavender", store=store)
+    check(r.returncode == 0 and entry in r.stdout
+          and os.path.isfile(os.path.join(store, ".search", "index.sqlite")),
+          "recall failed in Unicode MEMORY_DIR: " + r.stdout + r.stderr)
+
 # fresh user path: no MEMORY_DIR -> wake refuses, init creates, idempotent
 fresh = {k: v for k, v in os.environ.items() if k not in ("MEMORY_DIR", "ANTIGRAVITY_AGENT")}
 fresh["HOME"] = tempfile.mkdtemp(prefix="optmem-home-")

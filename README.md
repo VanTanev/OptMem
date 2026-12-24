@@ -1,7 +1,7 @@
 # OptMem
 
 Permanent memory for AI agents.
-One native binary, plug and play, with zero runtime dependencies.
+One native binary with no need for Python or ONNX Runtime.
 
 A fork of [VictorTaelin/OptMem](https://github.com/VictorTaelin/OptMem), rewritten in [Blood](https://github.com/anomalyco/blood).
 It keeps the original append-only fixed-width store format and adds:
@@ -18,7 +18,9 @@ It keeps the original append-only fixed-width store format and adds:
 
 ## Install
 
-On Linux (`x86_64` with x86-64-v3/AVX2, `arm64`) or macOS 15+ (Apple Silicon `arm64`):
+The installer supports Linux on `x86_64` and `arm64` and macOS 15 or later on Apple Silicon.
+The Linux `x86_64` binary requires `x86-64-v3`.
+AVX2 alone is insufficient.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/VanTanev/OptMem/main/install.sh | sh
@@ -30,6 +32,9 @@ Or with Homebrew (once published to `VanTanev/homebrew-tap`):
 brew install VanTanev/tap/optmem
 memo init
 ```
+
+The prebuilt macOS `arm64` binary has an ad-hoc signature.
+Apple has not notarized it.
 
 `memo init` prints a `## Memory` block.
 Paste that block at the top of your agent's `AGENTS.md` (or `CLAUDE.md`), and you are done.
@@ -59,7 +64,7 @@ Nothing runs in the background.
 
 ```
 ~/.optmem/
-  memo          the native binary (embedded SQLite FTS5 + pure-Blood BERT, no runtime deps)
+  memo          the native binary (embedded SQLite FTS5 + pure-Blood BERT)
   memory/
     LOG.txt     every memory, one per line, append-only, never edited
     TREE/       the summaries: a cache, rebuildable from the log alone

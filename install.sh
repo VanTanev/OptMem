@@ -5,7 +5,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/VanTanev/OptMem/main/install.sh | sh
 #
 # Set OPTMEM_VERSION=vX.Y.Z to install a specific release instead of latest.
-# Prebuilt Linux x86_64 binaries require x86-64-v3 (AVX2) CPUs.
+# Prebuilt Linux x86_64 binaries require x86-64-v3 CPUs.
 
 set -eu
 
@@ -17,9 +17,21 @@ arch="$(uname -m)"
 
 case "$os:$arch" in
   Linux:x86_64|Linux:amd64)
-    if [ -r /proc/cpuinfo ] && ! grep -qw avx2 /proc/cpuinfo; then
-      echo "Prebuilt Linux x86_64 binaries require AVX2 (x86-64-v3)." >&2
-      echo "Cross-compile with BLOOD_CPU=x86-64 on an AVX2 host: https://github.com/$REPO" >&2
+    if ! awk '
+      /^flags[[:space:]]*:/ {
+        split("", flags)
+        for (i = 1; i <= NF; i++) flags[$i] = 1
+        supported = (flags["avx2"] && flags["bmi1"] && flags["bmi2"] &&
+                     flags["fma"] && flags["f16c"] && flags["movbe"] &&
+                     flags["popcnt"] && flags["sse4_2"] &&
+                     (flags["xsave"] || flags["osxsave"]) &&
+                     (flags["abm"] || flags["lzcnt"]))
+        if (!supported) exit
+      }
+      END { exit !supported }
+    ' /proc/cpuinfo; then
+      echo "Prebuilt Linux x86_64 binaries require x86-64-v3. AVX2 alone is insufficient." >&2
+      echo "Cross-compile with BLOOD_CPU=x86-64 on an x86-64-v3 host: https://github.com/$REPO" >&2
       exit 1
     fi
     archive="optmem-linux-x86_64.tar.gz"
