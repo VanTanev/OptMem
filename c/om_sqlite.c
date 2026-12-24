@@ -1,3 +1,4 @@
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -83,6 +84,9 @@ int32_t om_sqlite_prepare(
 ) {
     if (db_raw == 0 || !out_stmt) {
         return SQLITE_MISUSE;
+    }
+    if (sql_len > (size_t)INT_MAX) {
+        return SQLITE_TOOBIG;
     }
     *out_stmt = 0;
     sqlite3 *db = (sqlite3 *)(uintptr_t)db_raw;

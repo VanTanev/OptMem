@@ -1,25 +1,27 @@
 # Homebrew Cask template for VanTanev/homebrew-tap (Casks/optmem.rb).
+# The release workflow populates __VERSION__ and __SHA256_*__ placeholders from
+# SHA256SUMS.txt and attaches the ready-to-publish optmem.rb to each release.
 # Install once published:
 #   brew install --cask VanTanev/tap/optmem
 #   memo init
 
 cask "optmem" do
-  version "0.2.0"
+  version "__VERSION__"
 
   on_macos do
     url "https://github.com/VanTanev/OptMem/releases/download/v#{version}/optmem-macos-universal.tar.gz"
-    sha256 :no_check # Replace with SHA-256 from SHA256SUMS.txt on release
+    sha256 "__SHA256_MACOS_UNIVERSAL__"
   end
 
   on_linux do
     on_intel do
       url "https://github.com/VanTanev/OptMem/releases/download/v#{version}/optmem-linux-x86_64.tar.gz"
-      sha256 :no_check # Replace with SHA-256 from SHA256SUMS.txt on release
+      sha256 "__SHA256_LINUX_X86_64__"
     end
 
     on_arm do
       url "https://github.com/VanTanev/OptMem/releases/download/v#{version}/optmem-linux-arm64.tar.gz"
-      sha256 :no_check # Replace with SHA-256 from SHA256SUMS.txt on release
+      sha256 "__SHA256_LINUX_ARM64__"
     end
   end
 

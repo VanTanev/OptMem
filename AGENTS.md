@@ -23,5 +23,5 @@ blood build --release -o target/memo
 python3 test.py --bin target/memo
 ```
 
-When changing credential rules, also verify `python3 tools/gen_credentials.py --check`.
-Confirm every expected test executed with zero skips or refusals, and report any unrun target platform as a gap.
+When changing credential rules or Unicode tokenizer tables, also verify `python3 tools/gen_credentials.py --check` and `python3 tools/gen_unicode_bert.py --check`.
+Confirm every expected test executed with zero skips or refusals, and report any unrun target platform or optional model run as a gap.

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.0)"
+        description: "Release tag (e.g. v0.1.0)"
         required: true
         type: string
 
@@ -16,6 +16,7 @@ permissions:
 
 env:
   BLOOD_VERSION: "0.0.21"
+  BLOOD_COMMIT: "db89777983e00eb6b6223929bf08f8f377eab9e5"
 
 jobs:
   build-linux-x86_64:
@@ -26,7 +27,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang lld musl-dev musl-tools
-          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version "${BLOOD_VERSION}"
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/${BLOOD_COMMIT}/tools/install/install.sh" | sh -s -- --version "${BLOOD_VERSION}"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Build static musl binary
         run: |
@@ -50,7 +51,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang lld musl-dev musl-tools
-          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version "${BLOOD_VERSION}"
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/${BLOOD_COMMIT}/tools/install/install.sh" | sh -s -- --version "${BLOOD_VERSION}"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Build static musl binary
         env:
@@ -74,7 +75,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Blood
         run: |
-          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version "${BLOOD_VERSION}"
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/${BLOOD_COMMIT}/tools/install/install.sh" | sh -s -- --version "${BLOOD_VERSION}"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Build arm64 + x86_64 universal2 binary
         run: |
@@ -95,12 +96,14 @@ jobs:
 
   build-windows-x86_64:
     runs-on: windows-latest
-    shell: pwsh
+    defaults:
+      run:
+        shell: pwsh
     steps:
       - uses: actions/checkout@v4
       - name: Install Blood
         run: |
-          Invoke-WebRequest -Uri https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -OutFile install-blood.ps1
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/anomalyco/blood/$env:BLOOD_COMMIT/tools/install/install.ps1" -OutFile install-blood.ps1
           pwsh -File install-blood.ps1 -Version $env:BLOOD_VERSION
           "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
       - name: Build Windows x86_64 binary
@@ -124,20 +127,35 @@ jobs:
       - build-windows-x86_64
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
-      - name: Generate SHA256SUMS.txt
+      - name: Generate SHA256SUMS.txt and populated Homebrew cask
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           cd release-assets
           sha256sum optmem-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
+          VER="${TAG#v}"
+          SHA_MAC="$(awk '/optmem-macos-universal\.tar\.gz$/ {print $1}' SHA256SUMS.txt)"
+          SHA_X64="$(awk '/optmem-linux-x86_64\.tar\.gz$/ {print $1}' SHA256SUMS.txt)"
+          SHA_ARM="$(awk '/optmem-linux-arm64\.tar\.gz$/ {print $1}' SHA256SUMS.txt)"
+          sed \
+            -e "s/__VERSION__/${VER}/g" \
+            -e "s/__SHA256_MACOS_UNIVERSAL__/${SHA_MAC}/g" \
+            -e "s/__SHA256_LINUX_X86_64__/${SHA_X64}/g" \
+            -e "s/__SHA256_LINUX_ARM64__/${SHA_ARM}/g" \
+            ../packaging/homebrew/optmem.rb > optmem.rb
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           gh release create "$TAG" release-assets/* \
+            --target "${{ github.sha }}" \
             --title "OptMem $TAG" \
             --generate-notes

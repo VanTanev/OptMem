@@ -8,41 +8,42 @@ Use this guide when changing storage, locking, credential detection, query parsi
    `LOG.txt` uses `LOG_REC = 320` bytes per record (`#<id> YYYY-MM-DD <text>` padded with spaces plus `\n`), and `TREE/<size>` uses `TREE_REC = 288` bytes per record.
    Multi-byte UTF-8 characters are counted in bytes.
    Records are sliced as raw bytes before UTF-8 decoding.
-   Stores written by the legacy Python `memo` and the Blood `memo` binary must be interchangeable byte for byte.
+   Stores written by the legacy Python `memo` and the Blood `memo` binary are interchangeable byte for byte.
 2. **Crash-safe append and cross-process locking.**
-   Every write (`log_append`, `tree_put`, `tree_drop`) acquires an exclusive lock on `<memory>/.lock` via `std.sys.Fs.with_lock`, truncates any partial trailing record (`len % rec != 0`), appends complete records, and calls `sync`.
-   Concurrent `memo note` processes must assign contiguous, unique IDs with zero lost or interleaved records.
+   Every write (`log_append`, `tree_put`, `tree_drop`) acquires an exclusive lock on `<memory>/.lock` via `std.sys.Fs.with_lock`, truncates any partial trailing record (`len % rec != 0`), writes complete records, and calls `sync`.
+   Concurrent `memo note` processes assign contiguous, unique IDs with zero lost or interleaved records.
 3. **Fail-closed credential refusal.**
-   `check` rejects empty inputs, multi-line inputs (including Unicode line separators matching Python `str.splitlines()`), inputs over `ENTRY_CHARS` bytes, and any text matching the 300 generated scanner rules or 6 extra rules.
-   The 3 PCRE extra rules use fallible `regex.compile_pcre` and search APIs.
+   `check_memory_text` rejects empty inputs, multi-line inputs (including Unicode line separators matching Python `str.splitlines()`), inputs over `ENTRY_CHARS` bytes, and any text matching the 300 generated scanner rules or 6 extra rules.
+   The 3 PCRE extra rules use fallible `regex.compile_pcre_with` and `try_captures_at` APIs.
    Any regex compile failure or backtracking budget exhaustion refuses the write rather than silently accepting a potential secret.
 4. **Disposable search cache and non-blocking wake.**
-   `.search/index.sqlite` syncs incrementally from `LOG.txt` by record count and last-record SHA-1 digest.
-   Corrupt cache files trigger deletion and rebuild.
+   `.search/index.sqlite` syncs incrementally from `LOG.txt` by record count and last-record SHA-1 digest, re-reading `log_len` inside `BEGIN IMMEDIATE`.
+   Corrupt cache files trigger deletion and rebuild, and negative or out-of-range rowids are rejected as corruption.
    Read-only or locked cache directories fall back to `:memory:`.
    Missing or malformed ONNX model files fall back cleanly to SQLite FTS5 keyword search, and search errors never prevent `memo wake` from waking a session.
 5. **WordPiece and BERT numerical parity.**
-   Pure-Blood WordPiece tokenization of `mdbr-leaf-ir/tokenizer.json` must match HuggingFace `tokenizers` token IDs across ASCII, Unicode accents, punctuation, CJK, and long truncation (`126` content tokens).
-   Pure-Blood 6-layer 384-dim BERT embeddings of `mdbr-leaf-ir/onnx/model_quantized.onnx` must achieve cosine similarity `>= 0.999` against Python `onnxruntime` across real memories.
+   Pure-Blood WordPiece tokenization (`wordpiece.blood` + `wordpiece_unicode.blood`) preserves `added_tokens`, applies Unicode 16 NFD accent stripping (including algorithmic Hangul Jamo decomposition), strips `Cc` and `Cf` controls, splits on Unicode `P*` punctuation, and truncates at 126 content tokens.
+   Pure-Blood 6-layer 384-dim BERT embeddings (`bert.blood`, model tag `mdbr-leaf-ir-blood-v1:<size>`) use exact `i32` `MatMulInteger` accumulation via `std.simd.i16x16.madd`, matching Python `onnxruntime` within `>= 0.99` cosine similarity on x86-64 AVX2 (where ORT's own `vpmaddubsw` saturation shifts embeddings by ~0.005 cosine between optimization levels).
 6. **Zero leaked SQLite handles.**
-   Every `Db` and `Stmt` handle is `linear` and consumed via `defer` or explicit close on every normal and error exit path.
+   Every `SqliteDb`, `SqliteStmt`, and `SearchIndex` handle is `linear` and consumed via `defer` or explicit close on every normal and error exit path.
 
 ## Verification layers
 
-- **Contracts (`requires` / `ensures`)** guard dyadic cover invariants, record alignment, and tensor dimensions.
-- **Native Blood tests (`blood test`)** verify cover algebra, record padding/repair, credential rules (positive, negative, entropy, PCRE fail-closed), URL/query tokenization, SQLite FTS5 sync and `:memory:` fallback, WordPiece tokenization, and BERT forward-pass math, plus `pkg/verify` mutation checks (`verify.breaks`) proving invariants catch deliberate faults.
-- **Black-box CLI suite (`python3 test.py --bin target/memo`)** drives the compiled executable across every subcommand, error message, config knob, paging boundary, Antigravity handoff, concurrent locking stress, corrupt/read-only cache, and real-model hybrid search.
-- **Differential parity check** compares the compiled Blood binary against the reference Python `memo` on identical fixture stores and verifies BERT cosine similarity `>= 0.999` on real memories.
+- **Contracts (`requires` and `ensures`)** guard dyadic cover bounds and record padding alignment.
+- **Native Blood tests (`optmem_tests.blood`, run via `blood test`)** verify cover tiling, compiling all 352 generated credential regexes in `pkg/regex`, URL credential password filtering, multibyte query parsing, `WordPiece` normalization/added-tokens/NFD/Hangul/truncation, ONNX protobuf `u64.MAX` overflow rejection, `dyn_quantize_u8` and `layer_norm_inplace` kernels, partial-record repair, SQLite FTS5 sync/rebuild, `:memory:` fallback, and negative rowid protection.
+- **Black-box CLI suite (`python3 test.py --bin target/memo`)** drives the compiled executable across every subcommand, error message, config knob, paging boundary, Antigravity handoff, concurrent 16-process locking stress, corrupt/read-only cache, symlinked `PATH` tool path, stdout write failure exit status, multibyte stdin truncation, and real-model hybrid search when `OPTMEM_MODELS` is set.
+- **Generator checks** (`python3 tools/gen_credentials.py --check` and `python3 tools/gen_unicode_bert.py --check`) verify both generated Blood files match their pinned upstream definitions.
 
 ## Running checks
 
 ```sh
 blood check --all-errors
 blood lint
-blood test
+blood test --show-output
 blood build --release -o target/memo
 python3 test.py --bin target/memo
 python3 tools/gen_credentials.py --check
+python3 tools/gen_unicode_bert.py --check
 ```
 
-Report any platform not directly executed (for example macOS or native Windows when running on Linux) as a verification gap.
+Report any target platform or optional check not directly executed (for example macOS, native Windows, Linux arm64, or `OPTMEM_MODELS` when weights are absent in CI) as a verification gap.

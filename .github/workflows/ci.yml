@@ -12,6 +12,7 @@ concurrency:
 
 env:
   BLOOD_VERSION: "0.0.21"
+  BLOOD_COMMIT: "db89777983e00eb6b6223929bf08f8f377eab9e5"
 
 jobs:
   linux:
@@ -26,7 +27,7 @@ jobs:
 
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         run: |
-          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version "${BLOOD_VERSION}"
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/${BLOOD_COMMIT}/tools/install/install.sh" | sh -s -- --version "${BLOOD_VERSION}"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Verify Blood checks, lint, and tests
@@ -35,7 +36,7 @@ jobs:
           blood pkg fetch
           blood load .
           blood check --all-errors
-          blood lint main.blood cover.blood store.blood credentials.blood credentials_generated.blood query.blood sqlite.blood wordpiece.blood bert.blood search.blood optmem_tests.blood
+          blood lint main.blood cover.blood store.blood credentials.blood credentials_generated.blood query.blood sqlite.blood wordpiece.blood wordpiece_unicode.blood bert.blood search.blood optmem_tests.blood
           blood test --show-output
 
       - name: Build release binary and run black-box CLI suite
@@ -44,9 +45,11 @@ jobs:
           blood build --release -o target/memo
           python3 test.py --bin target/memo
           python3 tools/gen_credentials.py --check
+          python3 tools/gen_unicode_bert.py --check
 
       - name: Verify static musl build
         run: |
-          blood build --release --target x86_64-unknown-linux-musl -o target/memo-musl
-          file target/memo-musl
-          python3 test.py --bin target/memo-musl
+          mkdir -p target/musl
+          blood build --release --target x86_64-unknown-linux-musl -o target/musl/memo
+          file target/musl/memo
+          python3 test.py --bin target/musl/memo

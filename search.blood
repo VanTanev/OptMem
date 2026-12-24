@@ -220,7 +220,8 @@ priv fn run_search_on_index(
             break
         }
     }
-    if phrase.len() > 2 && phrase.len() <= 80 && !all_stop {
+    let phrase_chars = count_chars(phrase)
+    if phrase_chars > 2 && phrase_chars <= 80 && !all_stop {
         let lit_hits = idx.literal(phrase, total)?
         literal_count = lit_hits.len()
         for id in lit_hits {
@@ -290,7 +291,18 @@ pub fn search_memories(
         defer { SearchIndex.close(move idx) }
         .Some(run_search_on_index(idx, query, total, limit, skip, backfill)?)
     } catch {
-        SqliteError { .. } => .None,
+        SqliteError { code, .. } => {
+            if code == SQLITE_CORRUPT || code == SQLITE_NOTADB {
+                let db_path = std.path.join(std.path.join(d, SEARCH_DIR), "index.sqlite")
+                let _ = try {
+                    std.sys.Fs.remove(db_path)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+            }
+            .None
+        }
         AppError { message } => fail AppError { message: message },
     }
     if persistent_res is .Some(res) {

@@ -110,7 +110,7 @@ priv fn parse_kv_entry(buf: [u8], start: u64, end: u64) -> (str, str) fails { Be
         let wt = tag & 7
         if wt == 2 {
             let ln = read_varint(buf, mut pos, end)?
-            if pos + ln > end {
+            if ln > end - pos {
                 fail BertError { detail: "truncated kv entry" }
             }
             let s = std.text.from_utf8_slice(buf[pos..pos + ln]) catch {
@@ -125,8 +125,14 @@ priv fn parse_kv_entry(buf: [u8], start: u64, end: u64) -> (str, str) fails { Be
         } else if wt == 0 {
             let _ = read_varint(buf, mut pos, end)?
         } else if wt == 1 {
+            if 8 > end - pos {
+                fail BertError { detail: "truncated fixed64 in kv entry" }
+            }
             pos += 8
         } else if wt == 5 {
+            if 4 > end - pos {
+                fail BertError { detail: "truncated fixed32 in kv entry" }
+            }
             pos += 4
         } else {
             fail BertError { detail: "unsupported protobuf wire type $wt" }
@@ -161,7 +167,7 @@ priv fn parse_tensor_proto(buf: [u8], start: u64, end: u64) -> (str, OnnxTensor)
                 int_data.push(v.to_i64())
             }
         } else if wt == 5 {
-            if pos + 4 > end {
+            if 4 > end - pos {
                 fail BertError { detail: "truncated fixed32 in tensor" }
             }
             let f = read_f32_le(buf, pos)
@@ -170,13 +176,13 @@ priv fn parse_tensor_proto(buf: [u8], start: u64, end: u64) -> (str, OnnxTensor)
             }
             pos += 4
         } else if wt == 1 {
-            if pos + 8 > end {
+            if 8 > end - pos {
                 fail BertError { detail: "truncated fixed64 in tensor" }
             }
             pos += 8
         } else if wt == 2 {
             let ln = read_varint(buf, mut pos, end)?
-            if pos + ln > end {
+            if ln > end - pos {
                 fail BertError { detail: "truncated bytes in tensor" }
             }
             let sub_end = pos + ln
@@ -252,12 +258,18 @@ priv fn parse_onnx_initializers(proto: [u8]) -> Map<str, OnnxTensor> fails { Ber
         if wt == 0 {
             let _ = read_varint(proto, mut pos, end)?
         } else if wt == 1 {
+            if 8 > end - pos {
+                fail BertError { detail: "truncated fixed64 in ModelProto" }
+            }
             pos += 8
         } else if wt == 5 {
+            if 4 > end - pos {
+                fail BertError { detail: "truncated fixed32 in ModelProto" }
+            }
             pos += 4
         } else if wt == 2 {
             let ln = read_varint(proto, mut pos, end)?
-            if pos + ln > end {
+            if ln > end - pos {
                 fail BertError { detail: "truncated ModelProto" }
             }
             if field == 7 {
@@ -282,12 +294,18 @@ priv fn parse_onnx_initializers(proto: [u8]) -> Map<str, OnnxTensor> fails { Ber
         if wt == 0 {
             let _ = read_varint(proto, mut gp, graph_end)?
         } else if wt == 1 {
+            if 8 > graph_end - gp {
+                fail BertError { detail: "truncated fixed64 in GraphProto" }
+            }
             gp += 8
         } else if wt == 5 {
+            if 4 > graph_end - gp {
+                fail BertError { detail: "truncated fixed32 in GraphProto" }
+            }
             gp += 4
         } else if wt == 2 {
             let ln = read_varint(proto, mut gp, graph_end)?
-            if gp + ln > graph_end {
+            if ln > graph_end - gp {
                 fail BertError { detail: "truncated GraphProto" }
             }
             if field == 5 {
@@ -304,12 +322,34 @@ priv fn parse_onnx_initializers(proto: [u8]) -> Map<str, OnnxTensor> fails { Ber
     out
 }
 
-priv fn tensor_bytes(inits: Map<str, OnnxTensor>, ext: [u8], name: str, expected_len: u64) -> Vec<u8> fails { BertError } {
+priv fn check_tensor_meta(t: OnnxTensor, name: str, want_dtype: u64, want_dims: [u64]) fails { BertError } {
+    if t.data_type != want_dtype {
+        fail BertError { detail: "unexpected ONNX dtype for $name (got ${t.data_type}, want $want_dtype)" }
+    }
+    if t.dims.len() != want_dims.len() {
+        fail BertError { detail: "unexpected ONNX rank for $name (got ${t.dims.len()}, want ${want_dims.len()})" }
+    }
+    for i in 0..want_dims.len() {
+        if t.dims[i] != want_dims[i] {
+            fail BertError { detail: "unexpected ONNX dim[$i] for $name (got ${t.dims[i]}, want ${want_dims[i]})" }
+        }
+    }
+}
+
+priv fn tensor_bytes(
+    inits: Map<str, OnnxTensor>,
+    ext: [u8],
+    name: str,
+    want_dtype: u64,
+    want_dims: [u64],
+    expected_len: u64,
+) -> Vec<u8> fails { BertError } {
     let .Some(t) = inits.get_view(name) else {
         fail BertError { detail: "missing ONNX initializer: $name" }
     }
+    check_tensor_meta(t, name, want_dtype, want_dims)?
     if t.is_external {
-        if t.ext_length != expected_len || t.ext_offset + t.ext_length > ext.len() {
+        if t.ext_length != expected_len || t.ext_offset > ext.len() || t.ext_length > ext.len() - t.ext_offset {
             fail BertError { detail: "bad external bounds for $name (got ${t.ext_length}, want $expected_len)" }
         }
         let out: Vec<u8> = Vec.with_capacity(expected_len)
@@ -328,10 +368,17 @@ priv fn tensor_bytes(inits: Map<str, OnnxTensor>, ext: [u8], name: str, expected
     out
 }
 
-priv fn tensor_f32_vec(inits: Map<str, OnnxTensor>, ext: [u8], name: str, expected_elems: u64) -> Vec<f32> fails { BertError } {
+priv fn tensor_f32_vec(
+    inits: Map<str, OnnxTensor>,
+    ext: [u8],
+    name: str,
+    want_dims: [u64],
+    expected_elems: u64,
+) -> Vec<f32> fails { BertError } {
     let .Some(t) = inits.get_view(name) else {
         fail BertError { detail: "missing ONNX float initializer: $name" }
     }
+    check_tensor_meta(t, name, 1, want_dims)?
     if t.float_data.len() == expected_elems {
         let out: Vec<f32> = Vec.with_capacity(expected_elems)
         for v in t.float_data {
@@ -339,7 +386,7 @@ priv fn tensor_f32_vec(inits: Map<str, OnnxTensor>, ext: [u8], name: str, expect
         }
         return out
     }
-    let raw = tensor_bytes(inits, ext, name, expected_elems * 4)?
+    let raw = tensor_bytes(inits, ext, name, 1, want_dims, expected_elems * 4)?
     let raw_v = raw.view_of()
     let out: Vec<f32> = Vec.with_capacity(expected_elems)
     for i in 0..expected_elems {
@@ -349,7 +396,8 @@ priv fn tensor_f32_vec(inits: Map<str, OnnxTensor>, ext: [u8], name: str, expect
 }
 
 priv fn tensor_scalar_f32(inits: Map<str, OnnxTensor>, ext: [u8], name: str) -> f32 fails { BertError } {
-    let v = tensor_f32_vec(inits, ext, name, 1)?
+    let empty_dims: Vec<u64> = []
+    let v = tensor_f32_vec(inits, ext, name, empty_dims.view_of(), 1)?
     v[0]
 }
 
@@ -357,6 +405,8 @@ priv fn tensor_scalar_u8(inits: Map<str, OnnxTensor>, name: str) -> i32 fails { 
     let .Some(t) = inits.get_view(name) else {
         fail BertError { detail: "missing ONNX scalar u8 initializer: $name" }
     }
+    let empty_dims: Vec<u64> = []
+    check_tensor_meta(t, name, 2, empty_dims.view_of())?
     if t.int_data.len() >= 1 {
         return t.int_data[0].to_i32()
     }
@@ -367,8 +417,9 @@ priv fn tensor_scalar_u8(inits: Map<str, OnnxTensor>, name: str) -> i32 fails { 
 }
 
 priv fn load_layernorm(inits: Map<str, OnnxTensor>, ext: [u8], prefix: str) -> LayerNormParams fails { BertError } {
-    let w = tensor_f32_vec(inits, ext, "${prefix}.weight", BERT_HIDDEN)?
-    let b = tensor_f32_vec(inits, ext, "${prefix}.bias", BERT_HIDDEN)?
+    let d1: [u64; 1] = [BERT_HIDDEN]
+    let w = tensor_f32_vec(inits, ext, "${prefix}.weight", d1, BERT_HIDDEN)?
+    let b = tensor_f32_vec(inits, ext, "${prefix}.bias", d1, BERT_HIDDEN)?
     LayerNormParams { weight: w, bias: b }
 }
 
@@ -382,9 +433,11 @@ priv fn load_linear_q8(
     full_out_dim: u64,
     keep_out_dim: u64,
 ) -> LinearQ8 fails { BertError } {
-    let raw_w = tensor_bytes(inits, ext, w_name, in_dim * full_out_dim)?
-    let raw_s = tensor_f32_vec(inits, ext, s_name, full_out_dim)?
-    let raw_b = tensor_f32_vec(inits, ext, b_name, full_out_dim)?
+    let w_dims: [u64; 2] = [in_dim, full_out_dim]
+    let o_dims: [u64; 1] = [full_out_dim]
+    let raw_w = tensor_bytes(inits, ext, w_name, 3, w_dims, in_dim * full_out_dim)?
+    let raw_s = tensor_f32_vec(inits, ext, s_name, o_dims, full_out_dim)?
+    let raw_b = tensor_f32_vec(inits, ext, b_name, o_dims, full_out_dim)?
     // Transpose [in_dim, full_out_dim] -> [keep_out_dim, in_dim] and precompute col_sum
     let wt: Vec<i8> = Vec.with_capacity(keep_out_dim * in_dim)
     let csum: Vec<i32> = Vec.with_capacity(keep_out_dim)
@@ -427,19 +480,22 @@ pub fn BertEncoder.from_dir(model_dir: str) -> BertEncoder needs { std.sys.Fs } 
     let data_bytes = std.sys.Fs.read(data_path) catch {
         std.sys.IoError { kind, .. } => fail BertError { detail: "cannot read model_quantized.onnx_data: ${kind.message()}" }
     }
-    let tag = "mdbr-leaf-ir:${data_bytes.len()}"
+    let tag = "mdbr-leaf-ir-blood-v1:${data_bytes.len()}"
     let inits = parse_onnx_initializers(proto_bytes.view_of())?
     let ext = data_bytes.view_of()
 
-    let word_emb = tensor_bytes(inits, ext, ".model.embeddings.word_embeddings.weight_quantized", BERT_VOCAB * BERT_HIDDEN)?
+    let word_dims: [u64; 2] = [BERT_VOCAB, BERT_HIDDEN]
+    let pos_dims: [u64; 2] = [BERT_MAX_POS, BERT_HIDDEN]
+    let tt_dims: [u64; 2] = [2, BERT_HIDDEN]
+    let word_emb = tensor_bytes(inits, ext, ".model.embeddings.word_embeddings.weight_quantized", 2, word_dims, BERT_VOCAB * BERT_HIDDEN)?
     let word_scale = tensor_scalar_f32(inits, ext, ".model.embeddings.word_embeddings.weight_scale")?
     let word_zp = tensor_scalar_u8(inits, ".model.embeddings.word_embeddings.weight_zero_point")?
 
-    let pos_emb = tensor_bytes(inits, ext, ".model.embeddings.position_embeddings.weight_quantized", BERT_MAX_POS * BERT_HIDDEN)?
+    let pos_emb = tensor_bytes(inits, ext, ".model.embeddings.position_embeddings.weight_quantized", 2, pos_dims, BERT_MAX_POS * BERT_HIDDEN)?
     let pos_scale = tensor_scalar_f32(inits, ext, ".model.embeddings.position_embeddings.weight_scale")?
     let pos_zp = tensor_scalar_u8(inits, ".model.embeddings.position_embeddings.weight_zero_point")?
 
-    let tt_raw = tensor_bytes(inits, ext, ".model.embeddings.token_type_embeddings.weight_quantized", 2 * BERT_HIDDEN)?
+    let tt_raw = tensor_bytes(inits, ext, ".model.embeddings.token_type_embeddings.weight_quantized", 2, tt_dims, 2 * BERT_HIDDEN)?
     let tt_scale = tensor_scalar_f32(inits, ext, ".model.embeddings.token_type_embeddings.weight_scale")?
     let tt_zp = tensor_scalar_u8(inits, ".model.embeddings.token_type_embeddings.weight_zero_point")?
     let tt_emb_0: Vec<f32> = Vec.with_capacity(BERT_HIDDEN)

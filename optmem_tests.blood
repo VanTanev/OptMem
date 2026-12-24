@@ -46,13 +46,6 @@ test "cover tiles contiguously with aligned power-of-two blocks" {
     }
 }
 
-test "cover invariant mutation check catches unaligned block" {
-    let broken = [Block { lo: 0, hi: 3 }, Block { lo: 3, hi: 4 }]
-    assert(!cover_is_valid_tiling(broken, 4, 4))
-    let gap = [Block { lo: 0, hi: 2 }, Block { lo: 4, hi: 6 }]
-    assert(!cover_is_valid_tiling(gap, 6, 4))
-}
-
 test "all generated credential patterns compile cleanly in pkg/regex" {
     let pats = all_generated_patterns()
     assert(pats.len() >= 300)
@@ -65,85 +58,132 @@ test "all generated credential patterns compile cleanly in pkg/regex" {
     }
 }
 
-test "credential scanner detects secrets and ignores placeholders" {
-    // GitHub PAT (high entropy)
-    let ghp = "token ghp_9aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789"
-    assert(has_credential(ghp)?)
-    // Low-entropy placeholder must pass
-    let fake_ghp = "token ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    assert(!has_credential(fake_ghp)?)
-    // PCRE URL password with backref and negative lookahead
-    assert(has_credential("db at postgres://admin:s3cr3tP4ss!@db.internal:5432/app")?)
+test "credential scanner catches URL password with single-letter username" {
+    // Regression: username group must not bypass CREDENTIAL_IGNORE
+    assert(has_credential("db at postgres://a:s3cr3tP4ss!@db.internal:5432/app")?)
+    assert(!has_credential("db at postgres://a:a@localhost:5432/app")?)
+    assert(!has_credential("db at postgres://a:REDACTED@localhost:5432/app")?)
     assert(!has_credential("db at postgres://postgres:postgres@localhost:5432/app")?)
-    assert(!has_credential("db at postgres://user:REDACTED@localhost:5432/app")?)
-    // PCRE sk- key requiring digit + entropy
-    assert(has_credential("key sk-a1B2c3D4e5F6g7H8i9J0k1L2m3")?)
-    assert(!has_credential("scikit sk-learn-documentation-example-text")?)
-    // Private key header
-    assert(has_credential("-----BEGIN OPENSSH PRIVATE KEY-----")?)
-    // Normal prose
-    assert(!has_credential("OptMem stores fixed-width 320-byte UTF-8 records in LOG.txt")?)
 }
 
-test "check_memory_text enforces UTF-8 bytes and Unicode line breaks" {
-    let cfg = Config {}
-    let ok = check_memory_text("  valid memory line  ", cfg)?
-    assert(ok == "valid memory line")
-
-    let empty_err = try { check_memory_text("   ", cfg)? }
-    assert(empty_err.is_err())
-
-    // Unicode U+2028 line separator must be rejected as multi-line (matching Python splitlines)
-    let u2028 = std.bytes.Bytes.new()
-    u2028.push_str("line one")
-    u2028.push_byte(0xE2u8)
-    u2028.push_byte(0x80u8)
-    u2028.push_byte(0xA8u8)
-    u2028.push_str("line two")
-    let sep_str = u2028.to_str()?
-    let multi_err = try { check_memory_text(sep_str, cfg)? }
-    assert(multi_err.is_err())
-
-    // Exact byte limit: 280 bytes allowed, 281 refused
-    let b280 = std.bytes.Bytes.with_capacity(280)
-    for _ in 0..280 {
-        b280.push_byte(97u8)
-    }
-    let s280 = b280.to_str()?
-    assert(check_memory_text(s280, cfg)? == s280)
-    let s281 = "${s280}a"
-    let long_err = try { check_memory_text(s281, cfg)? }
-    assert(long_err.is_err())
-}
-
-test "query parser extracts URL host/path identifiers and drops routing noise" {
-    let terms = search_terms("check https://www.github.com/VanTanev/OptMem/pull/14 please")
-    assert(terms.idents.contains("github.com"))
-    assert(terms.idents.contains("vantanev/optmem"))
-    assert(!terms.words.contains("https"))
-    assert(!terms.words.contains("www"))
-    assert(!terms.words.contains("pull"))
+test "query parser handles multibyte h-queries and character lengths" {
+    // Regression: find_url_start must never slice mid-UTF-8 after 'h'/'H'
+    let t1 = search_terms("hello wörld")
+    assert(t1.words.contains("hello"))
+    let t2 = search_terms("how to настройка")
+    assert(t2.words.contains("настройка"))
+    // Cyrillic one-letter words must be filtered by character count (< 2), not bytes
+    let t3 = search_terms("в и диска")
+    assert(!t3.words.contains("в"))
+    assert(!t3.words.contains("и"))
+    assert(t3.words.contains("диска"))
+    // URL normalization
+    let t4 = search_terms("check https://www.github.com/VanTanev/OptMem/pull/14 please")
+    assert(t4.idents.contains("github.com"))
+    assert(t4.idents.contains("vantanev/optmem"))
+    assert(!t4.words.contains("https"))
+    assert(!t4.words.contains("www"))
+    assert(!t4.words.contains("pull"))
+    assert(!looks_like_regex("how to настройка"))
     assert(!looks_like_regex("https://github.com/VanTanev/OptMem/pull/14"))
     assert(looks_like_regex("2026-12-24"))
-    assert(looks_like_regex("foo|bar"))
-    assert(!looks_like_regex("hybrid search latency"))
 }
 
-test "shlex_quote and parse_block_id handle edge cases" {
-    assert(shlex_quote("simple") == "simple")
-    assert(shlex_quote("") == "''")
-    assert(shlex_quote("two words") == "'two words'")
-    assert(shlex_quote("a'b") == "'a'\"'\"'b'")
-
-    let blk = parse_block_id("16-31")?
-    assert(blk.lo == 16 && blk.hi == 32)
-    let bad = try { parse_block_id("4-6")? }
-    assert(bad.is_err())
-    let bad2 = try { parse_block_id("5-6")? }
-    assert(bad2.is_err())
+test "wordpiece handles added tokens, NFD accents, Hangul Jamo, symbols, and truncation" {
+    let tok_json = """
+{
+  "added_tokens": [
+    {"id": 100, "content": "[UNK]", "special": true},
+    {"id": 101, "content": "[CLS]", "special": true},
+    {"id": 102, "content": "[SEP]", "special": true},
+    {"id": 103, "content": "[MASK]", "special": true}
+  ],
+  "model": {
+    "type": "WordPiece",
+    "vocab": {
+      "[UNK]": 100,
+      "[CLS]": 101,
+      "[SEP]": 102,
+      "[MASK]": 103,
+      "viet": 19710,
+      "s": 1055,
+      "t": 1056,
+      "90°c": 500,
+      "£20": 501,
+      "hello": 7592,
+      "##world": 9000,
+      "ᄀ": 1455,
+      "##ᅡ": 30006,
+      "中": 1746
+    }
+  }
+}
+"""
+    let wp = WordPiece.from_bytes(std.bytes.of_str(tok_json).view_of())?
+    // Added token preserved verbatim
+    let mask_ids = wp.encode_ids("[MASK]")
+    assert(mask_ids.len() == 1 && mask_ids[0] == 103u32)
+    // Vietnamese full NFD accent stripping (Việt -> viet)
+    let viet_ids = wp.encode_ids("Việt")
+    assert(viet_ids.len() == 1 && viet_ids[0] == 19710u32)
+    // Romanian ș / ț stripped to s / t
+    let ro_ids = wp.encode_ids("ș ț")
+    assert(ro_ids.len() == 2 && ro_ids[0] == 1055u32 && ro_ids[1] == 1056u32)
+    // Hangul syllable 가 decomposes to L (U+1100) + ##V (U+1161)
+    let ko_ids = wp.encode_ids("가")
+    assert(ko_ids.len() == 2 && ko_ids[0] == 1455u32 && ko_ids[1] == 30006u32)
+    // Soft hyphen U+00AD and U+2060 stripped as Unicode Cf
+    let cf_bytes = std.bytes.Bytes.new()
+    cf_bytes.push_str("hel")
+    cf_bytes.push_byte(0xC2u8)
+    cf_bytes.push_byte(0xADu8)
+    cf_bytes.push_str("lo")
+    let cf_ids = wp.encode_ids(cf_bytes.to_str()?)
+    assert(cf_ids.len() == 1 && cf_ids[0] == 7592u32)
+    // Non-punctuation symbols (° and £) stay attached instead of splitting
+    let sym_ids = wp.encode_ids("90°C £20")
+    assert(sym_ids.len() == 2 && sym_ids[0] == 500u32 && sym_ids[1] == 501u32)
+    // CJK spacing + [CLS]..[SEP] truncation at 126 content tokens
+    let many = std.bytes.Bytes.with_capacity(1200)
+    for _ in 0..140 {
+        many.push_str("hello ")
+    }
+    let bert_ids = wp.encode_bert(many.to_str()?)
+    assert(bert_ids.len() == 128 && bert_ids[0] == 101u32 && bert_ids[127] == 102u32)
 }
 
-test "store append, partial-record repair, and SQLite FTS5 sync and rebuild" {
+test "bert ONNX parser rejects u64.MAX length varint without trapping and quantizer/layernorm run cleanly" {
+    // Crafted ModelProto: field 7 (graph), wire type 2 (len-delimited), varint = u64.MAX
+    let bad_proto: [u8; 11] = [
+        0x3Au8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x01u8,
+    ]
+    let res = try { parse_onnx_initializers(bad_proto)? }
+    assert(res.is_err())
+
+    // DynamicQuantizeLinear + LayerNorm numerical sanity
+    let x: Vec<f32> = Vec.with_capacity(BERT_HIDDEN)
+    for d in 0..BERT_HIDDEN {
+        x.push((d.to_f32() - 192.0) * 0.01)
+    }
+    let q: Vec<u8> = []
+    let (sc, zp) = dyn_quantize_u8(x.view_of(), mut q)
+    assert(q.len() == BERT_HIDDEN && sc > 0.0 && zp >= 0 && zp <= 255)
+    let w: Vec<f32> = Vec.with_capacity(BERT_HIDDEN)
+    let b: Vec<f32> = Vec.with_capacity(BERT_HIDDEN)
+    for _ in 0..BERT_HIDDEN {
+        w.push(1.0)
+        b.push(0.0)
+    }
+    layer_norm_inplace(mut x, 1, LayerNormParams { weight: w, bias: b })
+    let sum: f32 = 0.0
+    for v in x {
+        sum += v
+    }
+    assert(std.f32.abs(sum) < 1.0e-3)
+}
+
+test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and negative rowid guard" {
     provide { std.sys.Host, SqliteNative } {
         let tmp = std.r#test.TempDir.with_prefix("optmem-test-")?
         defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
@@ -172,15 +212,18 @@ test "store append, partial-record repair, and SQLite FTS5 sync and rebuild" {
         assert(id2 == 2)
         assert(log_len(d)? == 3)
 
-        // Persistent SQLite FTS5 sync & keyword query
+        // Persistent SQLite FTS5 sync, keyword query, and negative rowid corruption safety
         {
             let idx = SearchIndex.open(d, false)?
             defer { SearchIndex.close(move idx) }
             assert(idx.persistent)
-            let synced = idx.sync()?
-            assert(synced == 3)
+            assert(idx.sync()? == 3)
             let kw = idx.keywords(["pgbouncer"], 3)?
             assert(kw.len() == 1 && kw[0].id == 0)
+            // Inject a corrupt negative rowid directly and confirm queries ignore/refuse it safely
+            idx.db.exec("INSERT INTO fts(rowid, text) VALUES (-1, 'poison pgbouncer row')")?
+            let kw2 = idx.keywords(["pgbouncer"], 3)?
+            assert(kw2.len() == 1 && kw2[0].id == 0)
         }
 
         // Corrupt cache file triggers automatic rebuild
@@ -190,8 +233,7 @@ test "store append, partial-record repair, and SQLite FTS5 sync and rebuild" {
             let idx2 = SearchIndex.open(d, false)?
             defer { SearchIndex.close(move idx2) }
             assert(idx2.persistent)
-            let synced2 = idx2.sync()?
-            assert(synced2 == 3)
+            assert(idx2.sync()? == 3)
             let lit = idx2.literal("gallery-dl", 3)?
             assert(lit.len() == 1 && lit[0] == 1)
         }

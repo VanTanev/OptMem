@@ -12,13 +12,19 @@ pub struct TokenizerError {
     pub detail: str,
 }
 
-/// Pure-Blood `bert-base-uncased` WordPiece tokenizer (matches HuggingFace `tokenizers`
-/// `BertNormalizer` + `BertPreTokenizer` + `WordPiece`).
-pub struct WordPiece {
-    priv vocab: Map<str, u32>,
+priv struct AddedToken {
+    pub content: str,
+    pub id: u32,
 }
 
-/// Loads `model.vocab` from a HuggingFace `tokenizer.json` file using streaming JSON parsing.
+/// Pure-Blood `bert-base-uncased` WordPiece tokenizer (matches HuggingFace `tokenizers`
+/// `added_tokens` + `BertNormalizer` + `BertPreTokenizer` + `WordPiece`).
+pub struct WordPiece {
+    priv vocab: Map<str, u32>,
+    priv added: Vec<AddedToken>,
+}
+
+/// Loads `added_tokens` and `model.vocab` from a HuggingFace `tokenizer.json` file.
 pub fn WordPiece.from_file(path: str) -> WordPiece needs { std.sys.Fs } fails { TokenizerError } {
     let raw = std.sys.Fs.read(path) catch {
         std.sys.IoError { kind, .. } => fail TokenizerError { detail: "cannot read tokenizer: ${kind.message()}" }
@@ -30,6 +36,7 @@ pub fn WordPiece.from_bytes(raw: [u8]) -> WordPiece fails { TokenizerError } {
     let pull = std.json.Pull.new(raw)
     let scratch = std.bytes.Bytes.with_capacity(128)
     let vocab: Map<str, u32> = Map.new()
+    let added: Vec<AddedToken> = []
     let found_vocab = false
     pull.enter_object() catch {
         std.json.Bad { .. } => fail TokenizerError { detail: "tokenizer.json root is not an object" }
@@ -44,7 +51,54 @@ pub fn WordPiece.from_bytes(raw: [u8]) -> WordPiece fails { TokenizerError } {
         let key = std.text.from_utf8_slice(key_bytes) catch {
             std.Malformed { .. } => fail TokenizerError { detail: "non-UTF8 top-level key in tokenizer.json" }
         }
-        if key == "model" {
+        if key == "added_tokens" {
+            pull.enter_array() catch {
+                std.json.Bad { .. } => fail TokenizerError { detail: "tokenizer.json added_tokens is not an array" }
+            }
+            while true {
+                let elem_opt = pull.next_elem_kind() catch {
+                    std.json.Bad { .. } => fail TokenizerError { detail: "malformed added_tokens array" }
+                }
+                if elem_opt is .None {
+                    break
+                }
+                pull.enter_object() catch {
+                    std.json.Bad { .. } => fail TokenizerError { detail: "added_tokens element is not an object" }
+                }
+                let content = ""
+                let id: u32 = 0u32
+                let has_id = false
+                while true {
+                    let ak_opt = pull.next_field_key_bytes(mut scratch) catch {
+                        std.json.Bad { .. } => fail TokenizerError { detail: "malformed added_token key" }
+                    }
+                    let .Some(ak_bytes) = ak_opt else {
+                        break
+                    }
+                    let ak = std.text.from_utf8_slice(ak_bytes) catch {
+                        std.Malformed { .. } => fail TokenizerError { detail: "non-UTF8 added_token key" }
+                    }
+                    if ak == "content" {
+                        content = pull.read_str() catch {
+                            std.json.Bad { .. } => fail TokenizerError { detail: "added_token content is not a string" }
+                        }
+                    } else if ak == "id" {
+                        let v = pull.read_u64() catch {
+                            std.json.Bad { .. } => fail TokenizerError { detail: "added_token id is not an integer" }
+                        }
+                        id = v.to_u32()
+                        has_id = true
+                    } else {
+                        pull.skip_value() catch {
+                            std.json.Bad { .. } => fail TokenizerError { detail: "failed skipping added_token field" }
+                        }
+                    }
+                }
+                if has_id && !content.is_empty() {
+                    added.push(AddedToken { content: move content, id: id })
+                }
+            }
+        } else if key == "model" {
             pull.enter_object() catch {
                 std.json.Bad { .. } => fail TokenizerError { detail: "tokenizer.json model is not an object" }
             }
@@ -93,7 +147,17 @@ pub fn WordPiece.from_bytes(raw: [u8]) -> WordPiece fails { TokenizerError } {
     if !found_vocab || vocab.len() == 0 {
         fail TokenizerError { detail: "tokenizer.json missing model.vocab" }
     }
-    WordPiece { vocab: vocab }
+    // Match longest added token first when scanning
+    added.sort_by { a, b =>
+        if a.content.len() > b.content.len() {
+            Ordering.Less
+        } else if a.content.len() < b.content.len() {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    WordPiece { vocab: vocab, added: added }
 }
 
 priv fn is_chinese_char(cp: u32) -> bool {
@@ -105,87 +169,6 @@ priv fn is_chinese_char(cp: u32) -> bool {
         || (cp >= 0x2B820u32 && cp <= 0x2CEAFu32)
         || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
         || (cp >= 0x2F800u32 && cp <= 0x2FA1Fu32)
-}
-
-priv fn is_control_char(cp: u32) -> bool {
-    if cp == 9u32 || cp == 10u32 || cp == 13u32 {
-        return false
-    }
-    (cp < 0x20u32)
-        || (cp >= 0x7Fu32 && cp <= 0x9Fu32)
-        || (cp >= 0x200Bu32 && cp <= 0x200Fu32)
-        || (cp >= 0x202Au32 && cp <= 0x202Eu32)
-        || cp == 0xFEFFu32
-}
-
-priv fn is_combining_mark(cp: u32) -> bool {
-    (cp >= 0x0300u32 && cp <= 0x036Fu32)
-        || (cp >= 0x1AB0u32 && cp <= 0x1AFFu32)
-        || (cp >= 0x1DC0u32 && cp <= 0x1DFFu32)
-        || (cp >= 0x20D0u32 && cp <= 0x20FFu32)
-        || (cp >= 0xFE20u32 && cp <= 0xFE2Fu32)
-}
-
-/// Folds lowercase precomposed Latin accented characters (NFD base + Mn) to ASCII base letters,
-/// matching `BertNormalizer(lowercase=True, strip_accents=None)`.
-priv fn strip_latin_accent(cp: u32) -> u32 {
-    match cp {
-        // Latin-1 Supplement lowercase accented letters
-        0x00E0u32 | 0x00E1u32 | 0x00E2u32 | 0x00E3u32 | 0x00E4u32 | 0x00E5u32 => 97u32, // a
-        0x00E7u32 => 99u32, // c
-        0x00E8u32 | 0x00E9u32 | 0x00EAu32 | 0x00EBu32 => 101u32, // e
-        0x00ECu32 | 0x00EDu32 | 0x00EEu32 | 0x00EFu32 => 105u32, // i
-        0x00F1u32 => 110u32, // n
-        0x00F2u32 | 0x00F3u32 | 0x00F4u32 | 0x00F5u32 | 0x00F6u32 => 111u32, // o
-        0x00F9u32 | 0x00FAu32 | 0x00FBu32 | 0x00FCu32 => 117u32, // u
-        0x00FDu32 | 0x00FFu32 => 121u32, // y
-        // Latin Extended-A common accented letters
-        0x0101u32 | 0x0103u32 | 0x0105u32 => 97u32, // a
-        0x0107u32 | 0x0109u32 | 0x010Bu32 | 0x010Du32 => 99u32, // c
-        0x010Fu32 => 100u32, // d
-        0x0113u32 | 0x0115u32 | 0x0117u32 | 0x0119u32 | 0x011Bu32 => 101u32, // e
-        0x011Du32 | 0x011Fu32 | 0x0121u32 | 0x0123u32 => 103u32, // g
-        0x0125u32 => 104u32, // h
-        0x0129u32 | 0x012Bu32 | 0x012Du32 | 0x012Fu32 => 105u32, // i
-        0x0135u32 => 106u32, // j
-        0x0137u32 => 107u32, // k
-        0x013Au32 | 0x013Cu32 | 0x013Eu32 => 108u32, // l
-        0x0144u32 | 0x0146u32 | 0x0148u32 => 110u32, // n
-        0x014Du32 | 0x014Fu32 | 0x0151u32 => 111u32, // o
-        0x0155u32 | 0x0157u32 | 0x0159u32 => 114u32, // r
-        0x015Bu32 | 0x015Du32 | 0x015Fu32 | 0x0161u32 => 115u32, // s
-        0x0163u32 | 0x0165u32 => 116u32, // t
-        0x0169u32 | 0x016Bu32 | 0x016Du32 | 0x016Fu32 | 0x0171u32 | 0x0173u32 => 117u32, // u
-        0x0175u32 => 119u32, // w
-        0x0177u32 => 121u32, // y
-        0x017Au32 | 0x017Cu32 | 0x017Eu32 => 122u32, // z
-        // Cyrillic й / ё (NFD decomposes й -> и + U+0306, ё -> е + U+0308)
-        0x0439u32 => 0x0438u32,
-        0x0451u32 => 0x0435u32,
-        _ => cp,
-    }
-}
-
-priv fn is_bert_punctuation(cp: u32) -> bool {
-    if (cp >= 33u32 && cp <= 47u32)
-        || (cp >= 58u32 && cp <= 64u32)
-        || (cp >= 91u32 && cp <= 96u32)
-        || (cp >= 123u32 && cp <= 126u32)
-    {
-        return true
-    }
-    if cp < 128u32 {
-        return false
-    }
-    (cp >= 0x00A1u32 && cp <= 0x00BFu32)
-        || (cp >= 0x2010u32 && cp <= 0x2027u32)
-        || (cp >= 0x2030u32 && cp <= 0x205Eu32)
-        || (cp >= 0x3001u32 && cp <= 0x3003u32)
-        || (cp >= 0x3008u32 && cp <= 0x301Fu32)
-        || (cp >= 0xFF01u32 && cp <= 0xFF0Fu32)
-        || (cp >= 0xFF1Au32 && cp <= 0xFF20u32)
-        || (cp >= 0xFF3Bu32 && cp <= 0xFF40u32)
-        || (cp >= 0xFF5Bu32 && cp <= 0xFF65u32)
 }
 
 priv fn push_utf8_cp(mut buf: std.bytes.Bytes, cp: u32) {
@@ -207,13 +190,14 @@ priv fn push_utf8_cp(mut buf: std.bytes.Bytes, cp: u32) {
 }
 
 priv fn bert_normalize(text: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(text.len() + 16)
+    // Pass 1: clean_text + handle_chinese_chars
+    let stage1 = std.bytes.Bytes.with_capacity(text.len() + 16)
     let i: u64 = 0
     while i < text.len() {
         let dec = std.text.decode_char(text, i)
         i += dec.len
         let cp: u32 = dec.c
-        if cp == 0u32 || cp == 0xFFFDu32 || is_control_char(cp) {
+        if cp == 0u32 || cp == 0xFFFDu32 || is_unicode_control(cp) {
             continue
         }
         let is_ws = cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32
@@ -221,30 +205,42 @@ priv fn bert_normalize(text: str) -> str {
             is_ws = std.text.is_whitespace(dec.c)
         }
         if is_ws {
-            out.push_byte(32u8)
+            stage1.push_byte(32u8)
             continue
         }
         if is_chinese_char(cp) {
-            out.push_byte(32u8)
-            push_utf8_cp(mut out, cp)
-            out.push_byte(32u8)
+            stage1.push_byte(32u8)
+            push_utf8_cp(mut stage1, cp)
+            stage1.push_byte(32u8)
             continue
         }
-        let low_cp: u32 = if cp >= 65u32 && cp <= 90u32 {
-            cp + 32u32
-        } else if cp >= 128u32 {
-            std.text.lower_char(dec.c)
-        } else {
-            cp
-        }
-        if is_combining_mark(low_cp) {
+        push_utf8_cp(mut stage1, cp)
+    }
+    let cleaned = stage1.to_str() catch {
+        std.Malformed { .. } => text.clone()
+    }
+    // Pass 2: full Unicode lowercase
+    let lowered = std.text.lower(cleaned)
+    // Pass 3: exact NFD decomposition + strip Mn marks (including Hangul Jamo)
+    let out = std.bytes.Bytes.with_capacity(lowered.len() + 16)
+    let nfd_buf: Vec<u32> = Vec.with_capacity(4)
+    let j: u64 = 0
+    while j < lowered.len() {
+        let dec = std.text.decode_char(lowered, j)
+        j += dec.len
+        let cp: u32 = dec.c
+        if cp < 128u32 {
+            out.push_byte(cp.to_u8())
             continue
         }
-        let stripped = strip_latin_accent(low_cp)
-        push_utf8_cp(mut out, stripped)
+        nfd_buf.clear()
+        push_nfd_stripped(cp, mut nfd_buf)
+        for out_cp in nfd_buf {
+            push_utf8_cp(mut out, out_cp)
+        }
     }
     out.to_str() catch {
-        std.Malformed { .. } => text.clone()
+        std.Malformed { .. } => lowered
     }
 }
 
@@ -255,13 +251,13 @@ priv fn bert_pretokenize(norm: str) -> Vec<str> {
     while i < norm.len() {
         let dec = std.text.decode_char(norm, i)
         let next_i = i + dec.len
-        let cp = dec.c
+        let cp: u32 = dec.c
         if cp == 32u32 {
             if start is .Some(st) {
                 tokens.push(norm[st..i].clone())
                 start = .None
             }
-        } else if is_bert_punctuation(cp) {
+        } else if is_unicode_punctuation(cp) {
             if start is .Some(st) {
                 tokens.push(norm[st..i].clone())
                 start = .None
@@ -281,7 +277,6 @@ priv fn bert_pretokenize(norm: str) -> Vec<str> {
 }
 
 priv fn encode_wordpiece_token(vocab: Map<str, u32>, tok: str, mut out: Vec<u32>) {
-    // Collect UTF-8 char byte offsets
     let offsets: Vec<u64> = Vec.with_capacity(tok.len() + 1)
     let pos: u64 = 0
     while pos < tok.len() {
@@ -331,13 +326,61 @@ priv fn encode_wordpiece_token(vocab: Map<str, u32>, tok: str, mut out: Vec<u32>
     }
 }
 
-/// Encodes `text` into content WordPiece token IDs (without `[CLS]` / `[SEP]`).
-pub fn WordPiece.encode_ids(wp: WordPiece, text: str) -> Vec<u32> {
-    let norm = bert_normalize(text)
+priv fn encode_plain_segment(vocab: Map<str, u32>, seg: str, mut out: Vec<u32>) {
+    if seg.is_empty() {
+        return
+    }
+    let norm = bert_normalize(seg)
     let pre = bert_pretokenize(norm)
-    let out: Vec<u32> = Vec.with_capacity(pre.len() + 8)
     for tok in pre {
-        encode_wordpiece_token(wp.vocab, tok, mut out)
+        encode_wordpiece_token(vocab, tok, mut out)
+    }
+}
+
+priv fn starts_with_bytes_at(hay: str, at: u64, needle: str) -> bool {
+    if needle.len() > hay.len() - at {
+        return false
+    }
+    for k in 0..needle.len() {
+        if hay.byte(at + k) != needle.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+/// Encodes `text` into content WordPiece token IDs (without `[CLS]` / `[SEP]`),
+/// preserving `added_tokens` verbatim before normalizing non-special spans.
+pub fn WordPiece.encode_ids(wp: WordPiece, text: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(32)
+    if wp.added.is_empty() {
+        encode_plain_segment(wp.vocab, text, mut out)
+        return out
+    }
+    let seg_start: u64 = 0
+    let pos: u64 = 0
+    while pos < text.len() {
+        let matched: Option<(u64, u32)> = .None
+        for a in wp.added {
+            if starts_with_bytes_at(text, pos, a.content) {
+                matched = .Some((a.content.len(), a.id))
+                break
+            }
+        }
+        if matched is .Some((mlen, mid)) {
+            if pos > seg_start {
+                encode_plain_segment(wp.vocab, text[seg_start..pos], mut out)
+            }
+            out.push(mid)
+            pos += mlen
+            seg_start = pos
+        } else {
+            let dec = std.text.decode_char(text, pos)
+            pos += dec.len
+        }
+    }
+    if seg_start < text.len() {
+        encode_plain_segment(wp.vocab, text[seg_start..text.len()], mut out)
     }
     out
 }

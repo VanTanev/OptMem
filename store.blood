@@ -127,7 +127,34 @@ pub fn home_dir() -> str needs { std.sys.Env } {
             return std.path.normalize(h)
         }
     }
+    if std.sys.Env.var("HOMEDRIVE") is .Some(drv) {
+        if std.sys.Env.var("HOMEPATH") is .Some(hp) {
+            if !drv.is_empty() && !hp.is_empty() {
+                return std.path.normalize("$drv$hp")
+            }
+        }
+    }
     ""
+}
+
+priv fn cwd_path() -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.resolve(".")?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Makes `p` absolute against the current working directory without following symlinks on `p`.
+pub fn abs_path(p: str) -> str needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    if std.path.is_abs_in(flavor, p) {
+        return std.path.normalize(p)
+    }
+    let .Some(cwd) = cwd_path() else {
+        return std.path.normalize(p)
+    }
+    std.path.normalize(std.path.join(cwd, p))
 }
 
 pub fn expand_path(p: str) -> str needs { std.sys.Env } {
@@ -155,19 +182,45 @@ pub fn pretty_path(p: str) -> str needs { std.sys.Env } {
     norm
 }
 
+priv fn find_on_path_no_resolve(cmd: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path_env) = std.sys.Env.var("PATH") else {
+        return .None
+    }
+    for dir in std.path.split_paths(path_env) {
+        if dir.is_empty() {
+            continue
+        }
+        let cand = abs_path(std.path.join(dir, cmd))
+        let exists = std.sys.Fs.exists(cand) catch {
+            std.sys.IoError { .. } => false
+        }
+        if exists {
+            return .Some(cand)
+        }
+        if std.path.host_flavor() == std.path.PathFlavor.Windows && !std.text.ascii_lower_str(cmd).ends_with(".exe") {
+            let cand_exe = "${cand}.exe"
+            let exists_exe = std.sys.Fs.exists(cand_exe) catch {
+                std.sys.IoError { .. } => false
+            }
+            if exists_exe {
+                return .Some(cand_exe)
+            }
+        }
+    }
+    .None
+}
+
 pub fn self_tool_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if std.sys.Env.arg0_bytes() is .Some(raw) {
         if (try raw.to_str()) is .Ok(arg0) {
-            if arg0.contains("/") || arg0.contains("\\") {
-                // Keep symlink spelling as invoked, resolving relative paths against cwd.
-                let abs = if std.path.is_abs_in(std.path.host_flavor(), arg0) {
-                    std.path.normalize(arg0)
-                } else {
-                    std.sys.Fs.resolve(arg0) catch {
-                        std.sys.IoError { .. } => arg0.clone()
-                    }
+            if !arg0.is_empty() {
+                if arg0.contains("/") || arg0.contains("\\") {
+                    // Keep symlink spelling as invoked (do not follow symlinks).
+                    return pretty_path(abs_path(arg0))
                 }
-                return pretty_path(abs)
+                if find_on_path_no_resolve(arg0) is .Some(found) {
+                    return pretty_path(found)
+                }
             }
         }
     }
@@ -177,13 +230,21 @@ pub fn self_tool_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process 
     pretty_path(self_p)
 }
 
-pub fn memory_dir() -> str needs { std.sys.Env } {
+pub fn memory_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     if std.sys.Env.var("MEMORY_DIR") is .Some(v) {
         if !v.is_empty() {
-            return expand_path(v)
+            let expanded = expand_path(v)
+            if expanded == "~" || expanded.starts_with("~/") || expanded.starts_with("~\\") {
+                fail AppError { message: "HOME is not set; cannot expand MEMORY_DIR='$v'." }
+            }
+            return abs_path(expanded)
         }
     }
-    expand_path("~/.optmem/memory")
+    let h = home_dir()
+    if h.is_empty() {
+        fail AppError { message: "HOME is not set; set HOME or MEMORY_DIR." }
+    }
+    abs_path(std.path.join(std.path.join(h, ".optmem"), "memory"))
 }
 
 pub fn log_path(d: str) -> str {
@@ -214,7 +275,7 @@ pub fn io_app_error(e: std.sys.IoError, fallback_path: str) -> AppError needs { 
 }
 
 pub fn ensure_store(me: str) -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
-    let d = memory_dir()
+    let d = memory_dir()?
     let is_dir = try {
         let st = std.sys.Fs.stat(d)?
         st.kind == std.sys.FileKind.Dir
@@ -274,10 +335,61 @@ pub fn splitlines_py(s: str) -> Vec<str> {
     out
 }
 
+priv fn is_py_space(cp: u32, ch: std.text.Char) -> bool {
+    if cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32
+        || cp == 11u32 || cp == 12u32 || cp == 28u32 || cp == 29u32
+        || cp == 30u32 || cp == 31u32 || cp == 133u32 || cp == 0xA0u32
+    {
+        return true
+    }
+    if cp < 128u32 {
+        return false
+    }
+    std.text.is_whitespace(ch)
+}
+
+/// Trims leading and trailing Unicode whitespace (matching Python `str.strip()`).
+pub fn trim_unicode(s: str) -> str {
+    let lo: u64 = 0
+    while lo < s.len() {
+        let dec = std.text.decode_char(s, lo)
+        if is_py_space(dec.c, dec.c) {
+            lo += dec.len
+        } else {
+            break
+        }
+    }
+    let hi: u64 = s.len()
+    let pos: u64 = lo
+    let last_non_ws: u64 = lo
+    while pos < hi {
+        let dec = std.text.decode_char(s, pos)
+        pos += dec.len
+        if !is_py_space(dec.c, dec.c) {
+            last_non_ws = pos
+        }
+    }
+    s[lo..last_non_ws].clone()
+}
+
+/// Trims trailing Unicode whitespace (matching Python `str.rstrip()`).
+pub fn rstrip_unicode(s: str) -> str {
+    let pos: u64 = 0
+    let last_non_ws: u64 = 0
+    while pos < s.len() {
+        let dec = std.text.decode_char(s, pos)
+        pos += dec.len
+        if !is_py_space(dec.c, dec.c) {
+            last_non_ws = pos
+        }
+    }
+    s[0..last_non_ws].clone()
+}
+
 /// Validates and trims one memory or summary line.
 /// Fails closed if the credential scanner detects a secret or encounters a regex error.
 pub fn check_memory_text(raw: str, config: Config) -> str fails { AppError } {
-    let text = raw.trim()
+    let text = trim_unicode(raw)
     if text.is_empty() {
         fail AppError { message: "Empty. A memory is one line of text." }
     }
@@ -518,19 +630,6 @@ pub fn pad_record(text: str, rec: u64) -> Vec<u8> fails { AppError }
     std.bytes.Bytes.into_vec(move buf)
 }
 
-priv fn rstrip_ascii(s: str) -> str {
-    let hi = s.len()
-    while hi > 0 {
-        let b = s.byte(hi - 1)
-        if b == 32u8 || b == 10u8 || b == 13u8 || b == 9u8 {
-            hi -= 1
-        } else {
-            break
-        }
-    }
-    s[0..hi].clone()
-}
-
 pub fn parse_log_line(line: str) -> MemoryRecord fails { AppError } {
     let sp1 = line.find(" ") catch {
         NotFound { .. } => fail AppError { message: "corrupt log record: $line" }
@@ -561,7 +660,7 @@ pub fn decode_log_records(raw: [u8]) -> Vec<MemoryRecord> fails { AppError } {
         let rec_str = std.text.from_utf8_slice(raw[start..end]) catch {
             std.Malformed { .. } => fail AppError { message: "LOG.txt contains invalid UTF-8." }
         }
-        out.push(parse_log_line(rstrip_ascii(rec_str))?)
+        out.push(parse_log_line(rstrip_unicode(rec_str))?)
     }
     out
 }
@@ -676,7 +775,7 @@ pub fn tree_get(d: str, me: str, lo: u64, hi: u64) -> Option<str> needs { std.sy
             message: "The summary of #$lo-${hi - 1} is corrupt. Run: $me forget $lo-${hi - 1}",
         }
     }
-    let trimmed = rstrip_ascii(text)
+    let trimmed = rstrip_unicode(text)
     if trimmed.is_empty() {
         .None
     } else {
@@ -729,7 +828,10 @@ pub fn tree_drop(d: str, lo: u64, hi: u64) -> Vec<Block> needs { std.sys.Env, st
                 let fd = std.sys.Fs.open(p, std.sys.OpenHow.ReadWrite) catch {
                     std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
                 }
-                let trunc_res = try { std.sys.Fs.truncate(fd, k * TREE_REC)? }
+                let trunc_res = try {
+                    std.sys.Fs.truncate(fd, k * TREE_REC)?
+                    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+                }
                 std.sys.Fs.close_quiet(move fd)
                 if trunc_res is .Err(e) {
                     fail io_app_error(e, p)
@@ -762,7 +864,7 @@ pub fn parse_block_id(s: str) -> Block fails { AppError } {
         std.Malformed { .. } => fail AppError { message: "'$s' is not a block id. Copy it from the prompt." },
         std.Overflow { .. } => fail AppError { message: "'$s' is not a block id. Copy it from the prompt." },
     }
-    if hi_incl < lo {
+    if hi_incl < lo || hi_incl == std.u64.MAX {
         fail AppError { message: "$s is not a block. Copy the id printed by wake, like 16-31." }
     }
     let hi = hi_incl + 1
@@ -851,7 +953,11 @@ pub fn next_nap(d: str, me: str, config: Config, total: u64, brief: bool) -> Opt
     let .Some(blk) = todo.get_cloned(0) else {
         return .None
     }
-    let rem = pending_count(d, total)? - 1
+    let cnt = pending_count(d, total)?
+    if cnt == 0 {
+        return .None
+    }
+    let rem = cnt - 1
     .Some(nap_prompt(d, me, config, blk, rem, brief)?)
 }
 

@@ -5,9 +5,6 @@ Package {
     deps: [
         Dep { name: "regex", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "db89777983e00eb6b6223929bf08f8f377eab9e5", path: "pkg/regex" } }
     ]
-    test_deps: [
-        Dep { name: "verify", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "db89777983e00eb6b6223929bf08f8f377eab9e5", path: "pkg/verify" } }
-    ]
     ffi: Ffi {
         symbols: ["om_sqlite_*"]
         common: Link {

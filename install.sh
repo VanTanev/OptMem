@@ -5,6 +5,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/VanTanev/OptMem/main/install.sh | sh
 #
 # Set OPTMEM_VERSION=vX.Y.Z to install a specific release instead of latest.
+# Prebuilt x86_64 binaries require x86-64-v3 (AVX2) CPUs.
 
 set -eu
 
@@ -72,5 +73,9 @@ mkdir -p "$DIR"
 cp "$tmp/memo" "$DIR/memo.new"
 chmod +x "$DIR/memo.new"
 mv "$DIR/memo.new" "$DIR/memo"
+
+# Clean up before exec because exec replaces the shell and skips EXIT traps.
+cleanup
+trap - EXIT
 
 exec "$DIR/memo" init

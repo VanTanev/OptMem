@@ -190,14 +190,38 @@ priv fn is_url_delim(b: u8) -> bool {
     is_ident_sep(b)
 }
 
+/// Counts Unicode scalar values (characters) in UTF-8 string `s`.
+pub fn count_chars(s: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let dec = std.text.decode_char(s, i)
+        i += dec.len
+        n += 1
+    }
+    n
+}
+
+priv fn match_ascii_ci(s: str, at: u64, lit: str) -> bool {
+    if lit.len() > s.len() - at {
+        return false
+    }
+    for k in 0..lit.len() {
+        let b = s.byte(at + k)
+        let low = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if low != lit.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
 priv fn find_url_start(s: str, from: u64) -> Option<u64> {
     let i = from
     while i + 7 <= s.len() {
         let b0 = s.byte(i)
         if b0 == 104u8 || b0 == 72u8 {
-            // Check http:// or https:// case-insensitively
-            let sub = std.text.ascii_lower_str(s[i..std.num.min(s.len(), i + 8)].clone())
-            if sub.starts_with("http://") || sub.starts_with("https://") {
+            if match_ascii_ci(s, i, "http://") || match_ascii_ci(s, i, "https://") {
                 return .Some(i)
             }
         }
@@ -362,7 +386,7 @@ pub fn parse_url(raw: str) -> (Vec<str>, Vec<str>) {
         }
     }
     for part in move split_host_parts(host) {
-        if part.len() >= 2 && !is_url_host_noise(part) && !is_stopword(part) {
+        if count_chars(part) >= 2 && !is_url_host_noise(part) && !is_stopword(part) {
             words.push(move part)
         }
     }
@@ -377,7 +401,7 @@ pub fn parse_url(raw: str) -> (Vec<str>, Vec<str>) {
         let s1 = std.text.lower(segs[1])
         if !is_url_path_noise(s0) && !is_url_path_noise(s1) {
             let pair = "$s0/$s1"
-            if pair.len() >= 5 {
+            if count_chars(pair) >= 5 {
                 idents.push(move pair)
             }
         }
@@ -392,11 +416,11 @@ pub fn parse_url(raw: str) -> (Vec<str>, Vec<str>) {
             continue
         }
         for tok in move find_words(sl) {
-            if !is_url_path_noise(tok) && !is_stopword(tok) && (tok.len() >= 2 || is_all_digits(tok)) {
+            if !is_url_path_noise(tok) && !is_stopword(tok) && (count_chars(tok) >= 2 || is_all_digits(tok)) {
                 words.push(move tok)
             }
         }
-        if has_ident_shape(seg) && sl.len() >= 3 {
+        if has_ident_shape(seg) && count_chars(sl) >= 3 {
             idents.push(move sl)
         }
     }
@@ -417,12 +441,12 @@ pub fn parse_url(raw: str) -> (Vec<str>, Vec<str>) {
             let val = decode_percent_lossy(val_raw)
             if is_url_query_keep(key) {
                 for tok in move find_words(std.text.lower(val)) {
-                    if tok.len() >= 2 && !is_stopword(tok) {
+                    if count_chars(tok) >= 2 && !is_stopword(tok) {
                         words.push(move tok)
                     }
                 }
                 let vl = std.text.lower(val.trim())
-                if vl.len() >= 3 && has_ident_shape(val) {
+                if count_chars(vl) >= 3 && has_ident_shape(val) {
                     idents.push(move vl)
                 }
             }
@@ -481,12 +505,12 @@ pub fn search_terms(text: str) -> SearchTerms {
 
     let words: Vec<str> = []
     for w in find_words(std.text.lower(cleaned)) {
-        if !is_stopword(w) && (w.len() >= 2 || is_all_digits(w)) {
+        if !is_stopword(w) && (count_chars(w) >= 2 || is_all_digits(w)) {
             push_unique(mut words, w)
         }
     }
     for w in url_words {
-        if !is_stopword(w) && (w.len() >= 2 || is_all_digits(w)) {
+        if !is_stopword(w) && (count_chars(w) >= 2 || is_all_digits(w)) {
             push_unique(mut words, w)
         }
     }
@@ -506,7 +530,7 @@ pub fn search_terms(text: str) -> SearchTerms {
         }
         if i > start {
             let tok = trim_ident_edges(cleaned[start..i].clone())
-            if tok.len() >= 3 && has_ident_shape(tok) {
+            if count_chars(tok) >= 3 && has_ident_shape(tok) {
                 push_unique(mut idents, std.text.lower(tok))
             }
         }

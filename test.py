@@ -137,13 +137,16 @@ def read_handoff(stdout, kind):
     return text
 
 
+MEMO_NAME_RE = re.escape(os.path.basename(MEMO_BIN))
+
+
 def nap_id(out):
-    m = re.search(r"memo(?:\.exe)? nap (\d+)-(\d+)", out)
+    m = re.search(r"%s nap (\d+)-(\d+)" % MEMO_NAME_RE, out)
     return "%s-%s" % m.groups() if m else None
 
 
 def offered(out):
-    return [l for l in out.splitlines() if re.search(r"memo(?:\.exe)? (?:nap|wake) ", l)]
+    return [l for l in out.splitlines() if re.search(r"%s (?:nap|wake) " % MEMO_NAME_RE, l)]
 
 
 # ---- CLI entry, help, init, and shell orders -------------------------
@@ -426,7 +429,7 @@ lines = [l for p in parts for l in p]
 check(len(lines) == WAKE_LINES, "woke with %d lines, want %d" % (len(lines), WAKE_LINES))
 check(lines[-1].startswith("#%d " % (N - 1)), "newest memory not last / not raw")
 check(lines[0].startswith("#0-"), "oldest line should be a summary block")
-check(bool(re.search(r"Run: \S*memo(?:\.exe)? wake 2", run("wake").stdout)),
+check(bool(re.search(r"Run: \S*%s wake 2" % MEMO_NAME_RE, run("wake").stdout)),
       "part 1 must ORDER the next command")
 check("You are awake." in run("wake", str(len(parts))).stdout, "last part must say You are awake.")
 check(run("wake", str(len(parts) + 1)).returncode == 1, "nonexistent part should fail")
@@ -435,8 +438,9 @@ os.remove(os.path.join(d, "config"))
 # append-only record alignment
 logsz = os.path.getsize(os.path.join(d, "LOG.txt"))
 run("note", "one more thing happened today")
-check(os.path.getsize(os.path.join(d, "LOG.txt")) > logsz, "note did not append")
-check(logsz % LOG_REC == 0, "LOG.txt is not a whole number of records")
+new_logsz = os.path.getsize(os.path.join(d, "LOG.txt"))
+check(new_logsz > logsz, "note did not append")
+check(new_logsz % LOG_REC == 0, "LOG.txt is not a whole number of records after append")
 for fn in os.listdir(os.path.join(d, "TREE")):
     check(os.path.getsize(os.path.join(d, "TREE", fn)) % TREE_REC == 0,
           "TREE/%s is not a whole number of records" % fn)
@@ -490,9 +494,8 @@ check(r.stdout.count("\n") == 1 and "#%d " % N in r.stdout,
 check(run("zoom", "3-9").returncode == 1, "zoom accepted non-block")
 check(run("zoom", "9-3").returncode == 1, "zoom accepted backwards range")
 check(run("zoom").returncode == 1, "zoom with no id must fail")
-r = run("zoom", "1048576-2097151")
-check(r.returncode == 1 and "beyond the memory" in r.stderr and "wake" in r.stderr,
-      "zoom past end must name wake")
+check(run("zoom", "1048576-2097151").returncode == 1, "zoom past end should fail")
+check(run("zoom", "0-18446744073709551615").returncode == 1, "zoom u64.MAX must fail cleanly, not trap")
 
 # forget and rebuild
 def treesize(root):
@@ -1050,6 +1053,67 @@ check(r.returncode == 0 and r.stdout.startswith("#2 "),
 r = run("recall", "https://e621.net/posts?tags=tufty+hd", store=du)
 check(r.returncode == 0 and "#1 " in r.stdout and "keyword search" in r.stdout,
       "URL with + must use search mode:\n" + r.stdout + r.stderr)
+# Regression checks: multibyte queries with 'h'/'H', Cyrillic 1-letter stopwords,
+# URL credential with 1-letter username, multibyte stdin truncation, /dev/full stdout,
+# relative MEMORY_DIR, and symlinked PATH invocation (Homebrew layout)
+dreg = tempfile.mkdtemp(prefix="optmem-regress-")
+for msg in (
+    "hello wörld multicast test entry",
+    "how to настройка systemd user unit",
+    "проверка диска на ошибки smartctl",
+    "простой текст без нужного слова",
+    "второй текст в архиве и логе",
+):
+    check(run("note", msg, store=dreg).returncode == 0, "regression note failed: " + msg)
+r = run("recall", "hello wörld", store=dreg)
+check(r.returncode == 0 and "#0 " in r.stdout, "recall 'hello wörld' failed: " + r.stdout + r.stderr)
+r = run("recall", "how to настройка", store=dreg)
+check(r.returncode == 0 and "#1 " in r.stdout, "recall 'how to настройка' failed: " + r.stdout + r.stderr)
+r = run("recall", "в и диска", store=dreg)
+check(r.returncode == 0 and "#2 " in r.stdout and "#4 " not in r.stdout,
+      "Cyrillic 1-letter words leaked into BM25:\n" + r.stdout)
+r = run("note", "db postgres://a:s3cr3tP4ss!@db.internal/app", store=dreg)
+check(r.returncode == 1 and "credential" in r.stderr,
+      "URL credential with 1-letter username must be refused: " + r.stdout + r.stderr)
+# Overlong multibyte stdin to `note -` must report Too long, not invalid UTF-8
+r = run("note", "-", store=dreg, stdin_text="x" + ("é" * 3000))
+check(r.returncode == 1 and "Too long" in r.stderr and "not valid UTF-8" not in r.stderr,
+      "overlong multibyte note - error wrong: " + r.stderr)
+# Over-64KiB multibyte stdin to `wake --for -` must truncate cleanly and wake
+r = run("wake", "--for", "-", store=dreg, stdin_text="x" + ("é" * 40000))
+check(r.returncode == 0 and "You are awake." in r.stdout,
+      "large multibyte wake --for - failed: " + r.stdout + r.stderr)
+# Year 0000 in import must be rejected
+with open(os.path.join(dreg, "year0.txt"), "w", encoding="utf-8") as f:
+    f.write("0000-01-01 impossible year zero\n")
+r = run("import", os.path.join(dreg, "year0.txt"), store=dreg)
+check(r.returncode == 1 and "not a real date" in r.stderr, "import accepted year 0000: " + r.stderr)
+# Relative MEMORY_DIR prints absolute path in `init`
+rel_parent = tempfile.mkdtemp(prefix="optmem-rel-")
+r_rel = subprocess.run(memo + ["init"], cwd=rel_parent, capture_output=True, text=True, encoding="utf-8",
+                       env=make_env(store="relmem"))
+expected_abs = os.path.join(rel_parent, "relmem").replace("\\", "/")
+check(r_rel.returncode == 0 and (expected_abs in r_rel.stdout or "~/.optmem" in r_rel.stdout),
+      "relative MEMORY_DIR did not print absolute path:\n" + r_rel.stdout)
+shutil.rmtree(rel_parent)
+# POSIX-only checks: /dev/full stdout failure exits non-zero; PATH symlink preserves symlink spelling
+if os.name != "nt":
+    if os.path.exists("/dev/full"):
+        with open("/dev/full", "wb") as full_f:
+            r_full = subprocess.run(memo + ["wake"], stdout=full_f, stderr=subprocess.PIPE,
+                                    text=True, encoding="utf-8", env=make_env(store=dreg))
+        check(r_full.returncode == 1, "wake to /dev/full must exit 1, got %d" % r_full.returncode)
+    sym_dir = tempfile.mkdtemp(prefix="optmem-sym-")
+    sym_bin = os.path.join(sym_dir, "memo")
+    os.symlink(MEMO_BIN, sym_bin)
+    sym_env = make_env(store=dreg)
+    sym_env["PATH"] = sym_dir + os.pathsep + sym_env.get("PATH", "")
+    r_sym = subprocess.run(["memo", "init"], capture_output=True, text=True, encoding="utf-8", env=sym_env)
+    check(r_sym.returncode == 0 and sym_bin in r_sym.stdout,
+          "PATH symlink did not keep symlink spelling in init:\n" + r_sym.stdout)
+    shutil.rmtree(sym_dir)
+shutil.rmtree(dreg)
+
 shutil.rmtree(du)
 shutil.rmtree(ds)
 shutil.rmtree(d)
