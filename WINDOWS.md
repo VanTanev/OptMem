@@ -1,6 +1,6 @@
 # Windows support
 
-OptMem ships as a single native `memo.exe` binary for Windows `x86_64`, with no Python or ONNX Runtime installation required.
+OptMem ships as a single native `memo.exe` binary for Windows `x86_64` (x86-64-v3/AVX2), with no Python or ONNX Runtime installation required.
 
 ## Install and usage
 

@@ -779,6 +779,7 @@ priv fn cmd_import(d: str, me: str, cfg: Config, args: [str]) needs { std.sys.En
     let existing = log_len(d)?
     let last = if existing > 0 { log_get(d, existing - 1)?.date } else { "0000-00-00" }
     let out: Vec<PendingEntry> = []
+    let first_line_no: u64 = 1
     let raw_lines = content.split("\n")
     // Mirror Python readlines() + rstrip("\n") (drop final empty element after trailing \n)
     let line_limit = raw_lines.len()
@@ -824,13 +825,16 @@ priv fn cmd_import(d: str, me: str, cfg: Config, args: [str]) needs { std.sys.En
         if is_cred {
             fail AppError { message: "line $line_no: $CREDENTIAL_REFUSAL" }
         }
+        if out.is_empty() {
+            first_line_no = line_no
+        }
         out.push(PendingEntry { date: date.clone(), text: move text })
         last = date
     }
     if out.is_empty() {
         fail AppError { message: "$path has no memories." }
     }
-    let base = log_append(d, out.view_of())?
+    let base = log_append_chronological(d, out.view_of(), first_line_no)?
     write_stdout_line("Imported ${plural(out.len(), "memory")}, #$base to #${base + out.len() - 1}.")?
     let n = pending_count(d, log_len(d)?)?
     if n > 0 {

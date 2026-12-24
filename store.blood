@@ -568,7 +568,11 @@ pub fn write_config(d: str, me: str, over: Map<str, u64>) needs { std.sys.Env, s
     ]
     let body = "${std.text.join(lines, "\n")}\n"
     let p = config_path(d)
-    std.sys.Fs.write(p, std.bytes.of_str(body)) catch {
+    // Follow symlinks so atomic write updates the target instead of replacing a symlinked config.
+    let target = std.sys.Fs.resolve(p) catch {
+        std.sys.IoError { .. } => p.clone()
+    }
+    std.sys.Fs.write(target, std.bytes.of_str(body)) catch {
         std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
     }
 }
@@ -732,14 +736,24 @@ pub fn log_raw_record(d: str, idx: u64) -> Vec<u8> needs { std.sys.Env, std.sys.
     std.bytes.Bytes.into_vec(move buf)
 }
 
-/// Appends `items` to `LOG.txt` under `.lock`, repairing any partial trailing record first.
-/// Returns the first assigned memory ID.
-pub fn log_append(d: str, items: [PendingEntry]) -> u64 needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+priv fn log_append_inner(
+    d: str,
+    items: [PendingEntry],
+    check_line_no: Option<u64>,
+) -> u64 needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let lp = lock_path(d)
     std.sys.Fs.with_lock(lp, std.os.FlockMode.Exclusive) {
         let p = log_path(d)
         repair_file(p, LOG_REC)?
         let base = log_len(d)?
+        if check_line_no is .Some(line_no) && base > 0 && items.len() > 0 {
+            let prev = log_get(d, base - 1)?
+            if items[0].date < prev.date {
+                fail AppError {
+                    message: "line $line_no: date ${items[0].date} precedes the previous memory (${prev.date}).",
+                }
+            }
+        }
         let payload = std.bytes.Bytes.with_capacity(items.len() * LOG_REC)
         for k in 0..items.len() {
             let item = items[k]
@@ -763,6 +777,18 @@ pub fn log_append(d: str, items: [PendingEntry]) -> u64 needs { std.sys.Env, std
         std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, lp),
         AppError { message } => fail AppError { message: message },
     }
+}
+
+/// Appends `items` to `LOG.txt` under `.lock`, repairing any partial trailing record first.
+/// Returns the first assigned memory ID.
+pub fn log_append(d: str, items: [PendingEntry]) -> u64 needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    log_append_inner(d, items, .None)?
+}
+
+/// Appends imported `items` under `.lock`, revalidating that `items[0].date` does not
+/// precede the last recorded memory's date after acquiring the exclusive lock.
+pub fn log_append_chronological(d: str, items: [PendingEntry], first_line_no: u64) -> u64 needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    log_append_inner(d, items, .Some(first_line_no))?
 }
 
 pub fn tree_get(d: str, me: str, lo: u64, hi: u64) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { AppError } {

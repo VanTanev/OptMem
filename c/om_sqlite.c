@@ -49,7 +49,7 @@ int32_t om_sqlite_open(const uint8_t *path, size_t path_len, uint64_t *out_db) {
         }
         return rc;
     }
-    sqlite3_busy_timeout(db, 30000);
+    sqlite3_busy_timeout(db, 2000);
     *out_db = (uint64_t)(uintptr_t)db;
     return SQLITE_OK;
 }

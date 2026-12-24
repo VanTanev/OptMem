@@ -257,18 +257,18 @@ test "bert ONNX parser rejects u64.MAX length varint and SIMD/quant/layernorm ma
         }
     }
 
-    // SIMD int8 dense dot product vs exact scalar reference
-    let dmat: Vec<i8> = Vec.with_capacity(64)
-    let dqv: Vec<i8> = Vec.with_capacity(64)
+    // SIMD int8 dense dot product vs exact scalar reference (67 dims covers SIMD + scalar tail)
+    let dmat: Vec<i8> = Vec.with_capacity(67)
+    let dqv: Vec<i8> = Vec.with_capacity(67)
     let expected_dot: i32 = 0
-    for d in 0..64 {
+    for d in 0..67 {
         let a = (((d * 41 + 5) % 255).to_i32() - 127).to_i8()
         let c = (((d * 53 + 11) % 255).to_i32() - 127).to_i8()
         dmat.push(a)
         dqv.push(c)
         expected_dot += a.to_i32() * c.to_i32()
     }
-    assert(dot_i8_simd(dmat.view_of(), 0, dqv.view_of(), 64) == expected_dot)
+    assert(dot_i8_simd(dmat.view_of(), 0, dqv.view_of(), 67) == expected_dot)
 }
 
 test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and corrupt rowid handling" {
@@ -340,11 +340,23 @@ test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and corrup
             assert(match bad_hi { .Err(SqliteError { code, .. }) => code == SQLITE_CORRUPT, _ => false })
             idx.db.exec("DELETE FROM vec")?
 
-            // Inject negative vector ID and confirm SQLITE_CORRUPT
-            idx.db.exec("INSERT INTO vec(id, v) VALUES (-1, X'00')")?
+            // Inject negative vector ID with valid 384-byte blob and confirm SQLITE_CORRUPT
+            idx.db.exec("INSERT INTO vec(id, v) VALUES (-1, zeroblob(384))")?
             let bad_neg_vec = try { idx.missing_vec_ids(BERT_DIMS)? }
             assert(match bad_neg_vec { .Err(SqliteError { code, .. }) => code == SQLITE_CORRUPT, _ => false })
             idx.db.exec("DELETE FROM vec")?
+
+            // Malformed meta.n must fail sync() with SQLITE_CORRUPT rather than silently turning into 0
+            idx.set_meta("n", "oops")?
+            let bad_meta_n_corrupt = try {
+                let _ = idx.sync()?
+                false
+            } catch {
+                SqliteError { code, .. } => code == SQLITE_CORRUPT,
+                AppError { .. } => false,
+            }
+            assert(bad_meta_n_corrupt)
+            idx.set_meta("n", "3")?
 
             // Inject corrupt negative FTS rowid and confirm checked_rowid rejects it as SQLITE_CORRUPT
             idx.db.exec("INSERT INTO fts(rowid, text) VALUES (-1, 'poison pgbouncer row')")?

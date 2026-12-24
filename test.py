@@ -1146,11 +1146,18 @@ if os.name != "nt":
     real_log = os.path.join(sl_root, "actual_LOG.txt")
     open(real_log, "wb").close()
     os.symlink(real_log, os.path.join(real_store, "LOG.txt"))
+    real_cfg = os.path.join(sl_root, "actual_config")
+    open(real_cfg, "wb").close()
+    cfg_link = os.path.join(real_store, "config")
+    os.symlink(real_cfg, cfg_link)
     link_store = os.path.join(sl_root, "link_store")
     os.symlink(real_store, link_store)
     r_sl_init = run("init", store=link_store)
     check(r_sl_init.returncode == 0 and "Found " in r_sl_init.stdout and "Created " not in r_sl_init.stdout,
           "symlinked MEMORY_DIR init should recognize existing dir:\n" + r_sl_init.stdout + r_sl_init.stderr)
+    r_sl_cfg = run("config", "WAKE_LINES=99", store=link_store)
+    check(r_sl_cfg.returncode == 0 and os.path.islink(cfg_link) and "99" in open(real_cfg, encoding="utf-8").read(),
+          "config replaced symlink instead of updating target:\n" + r_sl_cfg.stdout + r_sl_cfg.stderr)
     check(run("note", "first symlinked memory entry", store=link_store).returncode == 0, "symlink note 0 failed")
     check(run("note", "second symlinked memory entry", store=link_store).returncode == 0, "symlink note 1 failed")
     # Append a partial crash tail to the target log and confirm next note repairs only the tail, preserving #0 and #1

@@ -327,13 +327,13 @@ pub fn SearchIndex.set_meta(idx: SearchIndex, key: str, val: str) needs { Sqlite
     }
 }
 
-priv fn parse_u64_opt(s: Option<str>) -> u64 {
+priv fn parse_meta_n(s: Option<str>) -> u64 fails { SqliteError } {
     let .Some(v) = s else {
         return 0
     }
     std.num.parse_u64(v) catch {
-        std.Malformed { .. } => 0,
-        std.Overflow { .. } => 0,
+        std.Malformed { .. } => fail SqliteError { code: SQLITE_CORRUPT, message: "corrupt meta.n in search index: $v" },
+        std.Overflow { .. } => fail SqliteError { code: SQLITE_CORRUPT, message: "overflow meta.n in search index: $v" },
     }
 }
 
@@ -341,7 +341,7 @@ priv fn parse_u64_opt(s: Option<str>) -> u64 {
 /// Rebuilds if `LOG.txt` shrank or the last indexed record's SHA-1 digest changed.
 pub fn SearchIndex.sync(idx: SearchIndex) -> u64 needs { std.sys.Env, std.sys.Fs, SqliteNative } fails { AppError, SqliteError } {
     let n = log_len(idx.dir)?
-    let cur_n = parse_u64_opt(idx.meta("n")?)
+    let cur_n = parse_meta_n(idx.meta("n")?)?
     if cur_n == n {
         if n == 0 {
             return 0
@@ -356,7 +356,7 @@ pub fn SearchIndex.sync(idx: SearchIndex) -> u64 needs { std.sys.Env, std.sys.Fs
     // Re-read log_len inside SQLite's write lock so a concurrent writer indexing a
     // newer note cannot make `have > n` look like a shrunken log.
     let cur_len = log_len(idx.dir)?
-    let have = parse_u64_opt(idx.meta("n")?)
+    let have = parse_meta_n(idx.meta("n")?)?
     let need_rebuild = have > cur_len
     if !need_rebuild && have > 0 {
         let have_digest = idx.meta("digest")? ?? ""
@@ -473,11 +473,7 @@ pub fn SearchIndex.missing_vec_ids(idx: SearchIndex, dims: u64) -> Vec<u64> need
     let out: Vec<u64> = []
     idx.db.exec("BEGIN DEFERRED")?
     defer { rollback_ignore(idx.db) }
-    let n_str = idx.meta("n")? ?? "0"
-    let indexed_len = std.num.parse_u64(n_str) catch {
-        std.Malformed { .. } => fail SqliteError { code: SQLITE_CORRUPT, message: "corrupt meta.n in search index: $n_str" },
-        std.Overflow { .. } => fail SqliteError { code: SQLITE_CORRUPT, message: "overflow meta.n in search index: $n_str" },
-    }
+    let indexed_len = parse_meta_n(idx.meta("n")?)?
     let count: u64 = 0
     {
         let st = idx.db.prepare("SELECT count(*), min(id), max(id), sum(CASE WHEN length(v) != ? THEN 1 ELSE 0 END) FROM vec")?

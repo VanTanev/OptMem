@@ -19,7 +19,7 @@ case "$os:$arch" in
   Linux:x86_64|Linux:amd64)
     if [ -r /proc/cpuinfo ] && ! grep -qw avx2 /proc/cpuinfo; then
       echo "Prebuilt Linux x86_64 binaries require AVX2 (x86-64-v3)." >&2
-      echo "Build from source with BLOOD_CPU=x86-64: https://github.com/$REPO" >&2
+      echo "Cross-compile with BLOOD_CPU=x86-64 on an AVX2 host: https://github.com/$REPO" >&2
       exit 1
     fi
     archive="optmem-linux-x86_64.tar.gz"
@@ -28,6 +28,17 @@ case "$os:$arch" in
     archive="optmem-linux-arm64.tar.gz"
     ;;
   Darwin:arm64|Darwin:aarch64)
+    macos_ver="$(sw_vers -productVersion 2>/dev/null || true)"
+    macos_major="$(printf '%s' "$macos_ver" | cut -d. -f1)"
+    case "$macos_major" in
+      ''|*[!0-9]*) ;;
+      *)
+        if [ "$macos_major" -lt 15 ]; then
+          echo "Prebuilt macOS arm64 binaries require macOS 15 (Sequoia) or newer (found $macos_ver)." >&2
+          exit 1
+        fi
+        ;;
+    esac
     archive="optmem-macos-arm64.tar.gz"
     ;;
   Darwin:x86_64)
