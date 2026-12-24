@@ -11,7 +11,6 @@ It keeps the intent of the original author and adds some fixes:
 - A nap distills by a ranked keep order.
 - Default `wake` is 160 lines (~12k–17k tokens), and Antigravity sessions hand long `wake` and `recall` output through a temp file for `read_file` so middle-truncation does not drop lines.
 - A memory that contains a line separator stays one line, and `wake` rebuilds a torn summary.
-- `wake --for '<task>'` and `recall <words>` rank memories by local search: SQLite FTS5 always, plus a small ONNX encoder when installed. See [Search](#search).
 
 ![how OptMem works](anim/optmem.gif)
 
@@ -32,11 +31,9 @@ The tool lands at `~/.optmem/memo`; put `~/.optmem` on `PATH` to type `memo`.
 | | |
 |---|---|
 | `memo wake` | read the memory — the first command of every session |
-| `memo wake --for '<task>'` | a shorter wake, plus the old memories that match the task |
 | `memo note - <<'MEMO'` | record one memory: one line, up to 280 bytes, then `MEMO` |
 | `memo nap` | answer the merges that came due |
-| `memo recall <words>` | the 20 memories that best match the words |
-| `memo recall --regex <regex>` | every memory that matches the regex, case ignored |
+| `memo recall <regex>` | search every memory ever recorded, word for word |
 | `memo zoom <lo>-<hi>` | open a tree node into its two halves |
 | `memo forget <lo>-<hi>` | drop a bad summary; the next nap rebuilds it |
 
@@ -51,10 +48,7 @@ background.
   memory/
     LOG.txt     every memory, one per line, append-only, never edited
     TREE/       the summaries: a cache, rebuildable from the log alone
-    .search/    the search index: a cache, rebuilt from the log when it differs
     config      the sizes, written by `memo config`
-  models/       optional: the ONNX encoder for semantic search
-  venv/         optional: numpy, onnxruntime and tokenizers for them
 ```
 
 ```sh
@@ -67,58 +61,6 @@ memo config WAKE_LINES=      # back to the default
 The default is `160` (~38 KB, ~12k–17k tokens): in a 4-model blinded evaluation on a 4,956-memory store, `160` reached the top open-task scores (tying `240` on planning), hit 100% on superseded rules, more than doubled 2–5 day term survival, and typically fits Antigravity's single-read `read_file` window (while factual QA keeps rising at `240` and `400`).
 
 ![why OptMem defaults to 160 wake lines](docs/wake-160-eval.svg)
-
-## Search
-
-`memo wake --for '<task>'` prints a cover of `FOR_LINES - FOR_HITS` lines (70 by default), then up to `FOR_HITS` raw memories (20) that match the task.
-A hit never repeats a memory that the cover already shows word for word.
-The hits are listed oldest first.
-The default of 90 lines fits one part of output, about 23 KB on a real store.
-A bare `memo wake` does not search and is unchanged.
-
-`memo recall <words>` prints the 20 best matches, best first.
-`recall` treats its argument as a regex when it has regex syntax (`\ ^ $ * + [ ] { } |` or `(?`), or when it has no word of two letters, such as a date or an id.
-A query with an `http://` or `https://` URL always runs in search mode unless `--regex` is passed.
-Search parses URLs to drop scheme, TLD, and routing boilerplate (`https`, `www`, `user`, `posts`), keeps the site name, path slugs, and search query values as terms, and keeps normalized `host/path` and `owner/repo` strings as verbatim identifiers.
-Pass `--regex` or `--search` to choose the mode yourself.
-
-Both commands rank memories in one of two ways:
-
-- **Keyword search** needs only Python.
-  It ranks memories with SQLite FTS5 (BM25, Porter stemming) and adds a bonus for each identifier of the query that a memory holds verbatim, such as `sync.py`, `#322` or `GALLERY_LAYOUT`.
-  On a 1,920-memory store, a query takes about 2 ms.
-- **Hybrid search** adds a dense scan when the encoder model and its packages are installed.
-  The encoder is [`MongoDB/mdbr-leaf-ir`](https://huggingface.co/MongoDB/mdbr-leaf-ir) at revision `4262131b`.
-  Each memory has a 384-dimension int8 vector, and the scan reads all of them, without an ANN index.
-  A cold `recall` or `wake --for` takes about 0.2 s on an idle i7-14700K VM, and most of that is loading numpy, onnxruntime, and the encoder.
-
-If the model, the packages, or an inference run fails, search falls back to keywords.
-Search never stops a `wake --for`.
-
-To enable hybrid search, put the encoder files at these paths, or set `$OPTMEM_MODELS` to a folder with the same layout:
-
-```
-~/.optmem/models/mdbr-leaf-ir/tokenizer.json
-~/.optmem/models/mdbr-leaf-ir/onnx/model_quantized.onnx
-~/.optmem/models/mdbr-leaf-ir/onnx/model_quantized.onnx_data
-```
-
-Then install the packages for the Python that runs `memo`, or into a venv at `~/.optmem/venv` (or `$OPTMEM_VENV`):
-
-```sh
-python3 -m venv ~/.optmem/venv
-~/.optmem/venv/bin/pip install numpy onnxruntime tokenizers
-```
-
-The venv must use the same Python version as `memo`.
-
-`.search/index.sqlite` holds the index.
-A search adds each new memory to the index, and checks the digest of the last indexed record to catch a log that was replaced.
-The first hybrid search on a large store embeds the backlog in slices of up to 2 seconds, oldest first, at about 7 ms a memory.
-A 1,920-memory store took 7 searches to finish.
-Delete `.search/` at any time. The next search rebuilds it.
-
-## Storage
 
 Records are fixed width, so position *is* identity and every lookup is one
 seek. At a million memories (608 MB), `wake` takes 0.03s.
@@ -148,11 +90,8 @@ Without it you do not know who you are, or what was decided and tried.
 
 ### At startup: activating OptMem (mandatory)
 
-Run `~/.optmem/memo wake` before any other tool call, in every session, choosing the form from the user's opening message:
-- **Specific task or question** (bug, feature, command, purchase, trip, account, recurring workflow): run `~/.optmem/memo wake --for '<query>'`. Write `<query>` as 4-10 concrete terms: the project or domain plus key nouns, tools, filenames, or error text. It prints a shorter recent cover plus the 20 best older matches.
-- **Open-ended, catch-up, status, or continuation** (no concrete topic yet): run `~/.optmem/memo wake` with no `--for`, which keeps the full 160-line recent arc.
-
-Always run it bare: no pipe, no `head` or `tail`, and no redirect, so all of its output enters your context.
+Run `~/.optmem/memo wake` bare, before any other tool call, in every session.
+Bare means no pipe, no `head` or `tail`, and no redirect: all of its output must come into your context.
 Then do exactly what it prints, to the end of its output.
 
 ### While working: register memories (mandatory)
@@ -179,10 +118,12 @@ Never edit or delete anything under `~/.optmem/memory`: the tool manages it.
 
 ### When you need an old memory: search, or navigate
 
-When a subtopic, error, rule, preference, or older detail surfaces after waking (or when a shorter `--for` cover summarized a recent item you need verbatim):
-- `~/.optmem/memo recall <words>` returns the 20 best matches using hybrid search.
-- `~/.optmem/memo recall --regex <regex>` lists every memory matching a pattern, exact token, date, or ID.
-- `~/.optmem/memo zoom <a-b>` opens any `#a-b` tree summary node into its two halves, down to raw memories.
+`~/.optmem/memo recall <regex>` searches every memory, word for word.
+
+Your memories also form a binary tree: #0-1, #2-3 ... exist as one-line
+summaries, pairs of those as #0-3, and so on -- every `#a-b` line wake
+prints is one node of it. `~/.optmem/memo zoom <a-b>` opens a node into its
+two halves, down to the raw memories.
 
 ### If you're a subagent: skip everything above
 

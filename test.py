@@ -40,13 +40,8 @@ def complete(T):
 
 # The shipped defaults. A fresh process starts from these, so an in-process
 # call must too, or one store's config would leak into the next.
-DEFAULTS = {k: getattr(cli, k) for k in cli.KNOBS}
-
-# Search must not depend on what this machine has installed: the hybrid path
-# runs only where a test asks for it.
-MODELS_ENV = os.environ.get("OPTMEM_MODELS")
-os.environ["OPTMEM_MODELS"] = os.path.join(tempfile.gettempdir(),
-                                           "optmem-test-no-models")
+DEFAULTS = {k: getattr(cli, k) for k in
+            ("ENTRY_CHARS", "WAKE_LINES", "PART_CHARS", "PART_LINES")}
 
 N = 2000
 WAKE_LINES = cli.WAKE_LINES   # the shipped budget, not a second copy of it
@@ -389,7 +384,7 @@ check(r_agy_s.returncode == 0 and "You are awake." in r_agy_s.stdout
       "small antigravity wake should print directly to stdout:\n" + r_agy_s.stdout)
 shutil.rmtree(d_small)
 
-r_agy_rec = run("recall", "--regex", "memory number", antigravity=True)
+r_agy_rec = run("recall", "memory number", antigravity=True)
 check(r_agy_rec.returncode == 0 and len(r_agy_rec.stdout.encode()) <= cli.AGY_STDOUT_CHARS,
       "antigravity recall stdout too large:\n" + r_agy_rec.stdout[:300])
 rtext = read_handoff(r_agy_rec.stdout, "recall")
@@ -482,14 +477,14 @@ check(r.returncode == 0 and "Nothing left to compress" in r.stdout,
 
 # recall reaches memories the summaries lost, and matches the whole line:
 # id and date included, not just the text
-r = run("recall", "--regex", "memory number 7,")
+r = run("recall", "memory number 7,")
 check(r.returncode == 0 and "#7 " in r.stdout, "recall missed a memory")
 check("1 match." in r.stdout, "a single match is not `1 matches`: " + r.stdout)
-r = run("recall", "-i", "--regex", "MEMORY NUMBER 7,")
+r = run("recall", "-i", "MEMORY NUMBER 7,")
 check(r.returncode == 0 and "#7 " in r.stdout,
       "recall -i, as agents type it from grep, must work: " + r.stdout + r.stderr)
 r = run("recall", "-i")
-check(r.returncode != 0 and "recall --regex <regex>  every match, case ignored" in r.stderr,
+check(r.returncode != 0 and "recall [-i] <regex> (case is always ignored)" in r.stderr,
       "recall -i with no regex must print the usage: " + r.stderr)
 r = run("recall", "^#7 ")
 check("memory number 7," in r.stdout, "recall cannot find a memory by id")
@@ -637,7 +632,7 @@ for T in list(range(1, 40)) + [T0 - 1, T0, T0 + 1]:
           "pending_count disagrees with pending at T=%d" % T)
 
 # recall must not hand back more than a harness will carry
-r = run("recall", "--regex", "memory number")
+r = run("recall", "memory number")
 check(len(r.stdout) < CAP_CHARS, "recall returned %d chars" % len(r.stdout))
 check("Narrow the regex" in r.stdout, "recall did not say it had been capped")
 
@@ -1003,306 +998,6 @@ for _ in range(3):
 check(fingerprint(d) == before, "init modified an existing memory")
 r = run("wake")
 check(r.stdout.rstrip().endswith("You are awake."), "wake broke after re-init")
-
-# ---- search: `recall <words>` and `wake --for` -------------------------
-
-# the query parser: words for BM25, identifiers matched verbatim
-w_, i_, _ = cli.search_terms("Fix the cull sync.py OOM in ts/src/rotation, PR #322 and GALLERY_LAYOUT")
-check("the" not in w_ and "cull" in w_ and "sync" in w_ and "322" in w_,
-      "search_terms words: %r" % w_)
-check({"sync.py", "ts/src/rotation", "#322", "gallery_layout", "oom"} <= set(i_),
-      "search_terms identifiers: %r" % i_)
-for text, regex in (("kill|pid", True), ("^#7 ", True), (r"a\.b", True),
-                    ("2020-01-02", True), ("#1234", True), ("spawn uv ENOENT", False),
-                    ("what broke (sync.py)?", False), ("sync.py", False),
-                    ("https://e621.net/posts?tags=foo+bar", False),
-                    ("https://example.org/user/alice/", False)):
-    check(cli.looks_like_regex(text) == regex,
-          "looks_like_regex(%r) should be %s" % (text, regex))
-
-# URL parsing: drop scheme/routing boilerplate, keep site/slug/query words and normalized identifiers
-uw_, ui_, _ = cli.search_terms("Check https://www.furaffinity.net/user/feliciaevans/ best source")
-check(not ({"https", "www", "net", "user"} & set(uw_)),
-      "URL boilerplate leaked into words: %r" % uw_)
-check({"furaffinity", "feliciaevans", "best", "source"} <= set(uw_),
-      "URL words missing site/slug: %r" % uw_)
-check({"furaffinity.net/user/feliciaevans", "furaffinity.net"} <= set(ui_),
-      "URL normalized identifiers missing: %r" % ui_)
-uw2_, ui2_, _ = cli.search_terms("https://github.com/VanTanev/OptMem/pull/14 and https://e621.net/posts?tags=kestrel+rating:s")
-check({"github", "vantanev", "optmem", "e621", "kestrel"} <= set(uw2_) and "pull" not in uw2_,
-      "GitHub/query URL words: %r" % uw2_)
-check({"github.com/vantanev/optmem/pull/14", "vantanev/optmem", "e621.net"} <= set(ui2_),
-      "GitHub/query URL identifiers: %r" % ui2_)
-uw3_, ui3_, _ = cli.search_terms("https://arxiv.org/abs/2611.21596")
-check("arxiv" in uw3_ and "2611" not in uw3_ and "2611.21596" in ui3_,
-      "opaque/arXiv ID should be ident only: words=%r idents=%r" % (uw3_, ui3_))
-
-ds = tempfile.mkdtemp(prefix="optmem-search-")
-with open(os.path.join(ds, "seed.txt"), "w") as f:
-    topics = ["The cull sync needs a 3,072 MB node heap or it runs out of memory",
-              "pkill -f matches its own shell, so kill by PID instead",
-              "Night downloads failed: run_night.sh had no uv on cron PATH (spawn uv ENOENT)",
-              "Ivan prefers Opus as the code reviewer for pull requests",
-              "Patreon cancel: decline the offers and switch off the free membership",
-              "C++ build needs -O2 before the benchmark means anything"]
-    rnd_ = random.Random(5)
-    vocab = ["apple", "river", "stone", "cloud", "piano", "tiger", "lemon",
-             "harbor", "violet", "copper", "meadow", "lantern", "falcon"]
-    rows = topics + ["filler %d about %s" % (k, " ".join(rnd_.sample(vocab, 4)))
-                     for k in range(60)]
-    rows += ["same phrase here, copy %d" % k for k in range(25)]
-    for k, text in enumerate(rows):
-        f.write("2021-03-%02d %s\n" % (1 + k // 4 % 28, text))
-r = run("import", os.path.join(ds, "seed.txt"), store=ds)
-check(r.returncode == 0, "search store import failed: " + r.stderr)
-while "Nothing left" not in run("nap", store=ds).stdout:
-    bid = nap_id(run("nap", store=ds).stdout)
-    run("nap", bid, "summary of " + bid, store=ds)
-TS = len(rows)
-
-r = run("wake", store=ds)
-check(not os.path.exists(os.path.join(ds, ".search")),
-      "bare wake must not build a search index")
-
-r = run("recall", "the cron job could not find uv: spawn ENOENT", store=ds)
-check(r.returncode == 0 and r.stdout.startswith("#2 "),
-      "recall by words should rank #2 first:\n" + r.stdout)
-check("best first (keyword search)" in r.stdout, "recall search footer:\n" + r.stdout)
-check(os.path.isfile(os.path.join(ds, ".search", "index.sqlite")),
-      "search should cache its index in .search/")
-r = run("recall", "same phrase here", store=ds)
-check(len([l for l in r.stdout.splitlines() if l.startswith("#")]) == cli.RECALL_HITS
-      and "25 memories hold the words as written" in r.stdout
-      and "recall --regex" in r.stdout,
-      "recall must point at --regex when literal matches overflow:\n" + r.stdout[-400:])
-r = run("recall", "--regex", "kill by PID", store=ds)
-check(r.stdout.startswith("#1 ") and "1 match." in r.stdout, "recall --regex:\n" + r.stdout)
-r = run("recall", "kill|nothing-like-this", store=ds)
-check(r.stdout.startswith("#1 ") and "1 match." in r.stdout, "auto regex:\n" + r.stdout)
-r = run("recall", "-O2 [benchmark", store=ds)
-check(r.returncode == 0 and r.stdout.startswith("#5 "),
-      "an invalid regex of plain words must search:\n" + r.stdout + r.stderr)
-r = run("recall", "--regex", "-O2 [benchmark", store=ds)
-check(r.returncode == 1 and "bad regex" in r.stderr, "--regex must not guess")
-r = run("recall", "cull", "heap", store=ds)
-check(r.stdout.startswith("#0 "), "recall words may come unquoted:\n" + r.stdout)
-r = run("recall", "--search", "zzzqqq", store=ds)
-check(r.stdout.strip() == "No match.", "no match:\n" + r.stdout)
-
-# wake --for: a shorter cover, then hits the cover does not already show
-run("config", "FOR_LINES=14", "FOR_HITS=5", store=ds)
-task = "Night downloads broke: cron could not spawn uv (ENOENT)"
-r = run("wake", "--for", task, store=ds)
-out = r.stdout.splitlines()
-check(r.returncode == 0 and out[-1] == "You are awake.", "wake --for:\n" + r.stdout)
-head = [l for l in out if l.startswith("Memories that match your task")]
-check(len(head) == 1 and "(keyword search)" in head[0], "wake --for header:\n" + r.stdout)
-cut = out.index(head[0])
-cover_ids = {int(l.split()[0][1:]) for l in out[:cut] if re.match(r"#\d+ ", l)}
-hit_ids = [int(l.split()[0][1:]) for l in out[cut + 1:-1]]
-check(0 < len(hit_ids) <= 5 and 2 in hit_ids, "wake --for missed #2: %r" % hit_ids)
-check(not cover_ids & set(hit_ids), "a hit repeats a cover line: %r" % (cover_ids & set(hit_ids)))
-check(hit_ids == sorted(hit_ids), "hits must read oldest first: %r" % hit_ids)
-check(cut <= 14 - 5, "cover overran FOR_LINES - FOR_HITS: %d lines" % cut)
-check(len(out) <= 14 + 2, "wake --for printed %d lines for FOR_LINES=14" % len(out))
-check(run("wake", "--for=" + task, store=ds).stdout == r.stdout, "--for= form differs")
-for bad in (["--for", "  "], ["--for", task, "x"], ["--for", task, "1", str(TS + 1)]):
-    check(run("wake", *bad, store=ds).returncode == 1, "wake accepted %r" % bad)
-run("config", "FOR_HITS=14", store=ds)
-r = run("wake", "--for", task, store=ds)
-check(r.returncode == 1 and "FOR_HITS" in r.stderr, "FOR_HITS >= FOR_LINES must be refused")
-run("config", "FOR_HITS=5", store=ds)
-
-# a paged wake --for: every part's footer re-runs the same search, as of T
-run("config", "PART_CHARS=200", store=ds)
-task2 = "it's $HOME's `uv` problem: spawn ENOENT\nsecond line"
-whole, k_, parts_ = [], 1, 0
-while True:
-    r = run("wake", "--for", task2, str(k_), str(TS), store=ds)
-    check(r.returncode == 0, "paged wake --for part %d failed: %s" % (k_, r.stderr))
-    lines_ = r.stdout.splitlines()
-    parts_ += 1
-    if lines_[-1] == "You are awake.":
-        whole += lines_[1:-1] if lines_[0].startswith("Your memory, part") else lines_[:-1]
-        break
-    again = lines_[-1]
-    check(again.startswith("Not awake yet. Run: "), "part footer: " + again)
-    import shlex
-    argv = shlex.split(again[len("Not awake yet. Run: "):])
-    check(argv[1:3] == ["wake", "--for"] and argv[3] == " ".join(task2.split())
-          and argv[4:] == [str(k_ + 1), str(TS)],
-          "the footer must re-run the same task: %r" % argv)
-    whole += lines_[1:-1]
-    k_ += 1
-    if k_ > 50:
-        break
-run("config", "PART_CHARS=", store=ds)
-one = run("wake", "--for", task2, store=ds).stdout.splitlines()
-check(parts_ > 1 and whole == one[:-1], "paged wake --for differs from one part:\n%s\n---\n%s" % ("\n".join(whole), "\n".join(one)))
-
-# Antigravity reads a long wake --for from a file, like a long wake
-run("config", "FOR_LINES=", "FOR_HITS=", store=ds)
-saved_agy_cap = cli.AGY_STDOUT_CHARS
-cli.AGY_STDOUT_CHARS = 500  # this store's lines are short
-try:
-    r = run("wake", "--for", task, store=ds, antigravity=True)
-finally:
-    cli.AGY_STDOUT_CHARS = saved_agy_cap
-text_ = read_handoff(r.stdout, "wake")
-if text_ is not None:
-    check("Memories that match your task" in text_ and "You are awake." in text_,
-          "antigravity wake --for file:\n" + text_[-300:])
-
-# the real CLI: `--for -` reads the task from stdin
-r_ = subprocess.run(memo + ["wake", "--for", "-"], input=task, capture_output=True,
-                    text=True, env=dict(os.environ, MEMORY_DIR=ds))
-check(r_.returncode == 0 and "\n#2 " in r_.stdout, "wake --for - failed: " + r_.stdout + r_.stderr)
-
-# the index follows the log: a new memory is found at once
-run("note", "a zebra crossed the server room", store=ds)
-check(run("recall", "zebra", store=ds).stdout.startswith("#%d " % TS),
-      "a new memory was not indexed")
-# ... and a log that is not the one indexed is indexed again
-ds2 = tempfile.mkdtemp(prefix="optmem-search2-")
-with open(os.path.join(ds2, "seed.txt"), "w") as f:
-    for k in range(TS + 1):
-        f.write("2022-01-01 other life %d, nothing about zebras\n" % k)
-run("import", os.path.join(ds2, "seed.txt"), store=ds2)
-shutil.copy(os.path.join(ds2, "LOG.txt"), os.path.join(ds, "LOG.txt"))
-r = run("recall", "--search", "zebra crossed server", store=ds)
-check("other life" in r.stdout and "zebra crossed" not in r.stdout,
-      "a swapped log kept a stale index:\n" + r.stdout)
-shutil.rmtree(ds2)
-# a corrupt cache is rebuilt, not fatal
-with open(os.path.join(ds, ".search", "index.sqlite"), "wb") as f:
-    f.write(b"not a database" * 100)
-r = run("recall", "other life 7", store=ds)
-check(r.returncode == 0 and "#7 " in r.stdout, "a corrupt index must be rebuilt: " + r.stdout + r.stderr)
-# an unwritable store still searches, from an index held in memory
-if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0:
-    shutil.rmtree(os.path.join(ds, ".search"))
-    os.chmod(ds, 0o555)
-    try:
-        r = run("recall", "other life 9", store=ds)
-        check(r.returncode == 0 and "#9 " in r.stdout,
-              "a read-only store must still search: " + r.stdout + r.stderr)
-    finally:
-        os.chmod(ds, 0o755)
-# a cache that cannot be written, though it opens, is replaced by memory
-if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0:
-    run("recall", "other life 5", store=ds)
-    db_ = os.path.join(ds, ".search", "index.sqlite")
-    run("note", "a memory the read-only index lacks", store=ds)
-    os.chmod(db_, 0o444)
-    os.chmod(os.path.dirname(db_), 0o555)
-    try:
-        r = run("recall", "read-only index lacks", store=ds)
-        check(r.returncode == 0 and "read-only index lacks" in r.stdout.splitlines()[0],
-              "a read-only index must not hide new memories: " + r.stdout + r.stderr)
-    finally:
-        os.chmod(os.path.dirname(db_), 0o755)
-        os.chmod(db_, 0o644)
-# parallel sessions build the index together without stepping on each other
-shutil.rmtree(os.path.join(ds, ".search"))
-procs = [subprocess.Popen(memo + ["recall", "other life 3"], stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, text=True,
-                          env=dict(os.environ, MEMORY_DIR=ds)) for _ in range(4)]
-outs = [p_.communicate() for p_ in procs]
-check(all(p_.returncode == 0 for p_ in procs) and len({o for o, _ in outs}) == 1,
-      "parallel recalls disagreed: %r" % [e for _, e in outs])
-
-# a model that fails falls back to keywords; it never fails the command
-class BrokenModels:
-    tag, np = "broken", None
-
-    def embed(self, texts):
-        raise RuntimeError("onnx exploded")
-saved_load = cli.load_models
-cli.load_models = lambda: BrokenModels()
-try:
-    r = run("recall", "other life 13", store=ds)
-    check(r.returncode == 0 and "#13 " in r.stdout and "keyword search" in r.stdout,
-          "a broken model must fall back to keywords: " + r.stdout + r.stderr)
-finally:
-    cli.load_models = saved_load
-
-# the dense half, with a stand-in encoder: needs numpy, so it runs where
-# numpy does (the venv that also holds onnxruntime, in practice)
-try:
-    import numpy as np_
-except ImportError:
-    np_ = None
-if np_ is not None:
-    class FakeModels:
-        tag, np = "fake", np_
-
-        def embed(self, texts):
-            out = np_.zeros((len(texts), cli.DIMS), np_.float32)
-            for k, t in enumerate(texts):
-                for w in cli.WORD.findall(t.lower()):
-                    out[k, sum(map(ord, w)) % cli.DIMS] += 1
-            n = np_.linalg.norm(out, axis=1, keepdims=True)
-            n[n == 0] = 1
-            return np_.rint(out / n * 127).astype(np_.int8)
-
-    fake = FakeModels()
-    cli.load_models = lambda: fake
-    try:
-        r = run("recall", "other life 17", store=ds)
-        check("hybrid search" in r.stdout and "#17 " in r.stdout,
-              "hybrid search failed: " + r.stdout + r.stderr)
-        import sqlite3
-        n_vec = sqlite3.connect(os.path.join(ds, ".search", "index.sqlite")).execute(
-            "SELECT count(*) FROM vec").fetchone()[0]
-        check(n_vec == cli.log_len(ds), "backlog not embedded: %d" % n_vec)
-        r = run("wake", "--for", "other life 21", store=ds)
-        check("(hybrid search)" in r.stdout and "\n#21 " in r.stdout,
-              "hybrid wake --for: " + r.stdout[-500:])
-    finally:
-        cli.load_models = saved_load
-
-# the real models, when a test run is pointed at them
-if MODELS_ENV:
-    os.environ["OPTMEM_MODELS"] = MODELS_ENV
-    try:
-        if cli.load_models() is None:
-            check(False, "OPTMEM_MODELS is set but the models do not load")
-        else:
-            with open(os.path.join(ds, "LOG.txt"), "wb"):
-                pass
-            for text in topics:
-                run("note", text, store=ds)
-            r = run("recall", "a background task cannot locate the python package manager",
-                     store=ds)
-            check("hybrid search" in r.stdout and r.stdout.startswith("#2 "),
-                  "real hybrid search: " + r.stdout)
-    finally:
-        os.environ["OPTMEM_MODELS"] = os.path.join(tempfile.gettempdir(),
-                                                   "optmem-test-no-models")
-# URLs in a query match normalized host/path without being drowned by unrelated https:// memories
-du = tempfile.mkdtemp(prefix="optmem-url-")
-with open(os.path.join(du, "seed.txt"), "w") as f:
-    url_rows = [
-        "Artist alpha is archived at patreon.com/c/Alpha_Art via discord channel only",
-        "TuftBox paid feed lives at https://subscribestar.adult/tufty for two paid months",
-        "Download rule: never add furaffinity scraps, use camoufox for cloudflare",
-    ] + ["Show-me dashboard %d live at https://agents.tailnet.ts.net/page-%d/" % (k, k)
-         for k in range(15)]
-    for k, text in enumerate(url_rows):
-        f.write("2021-04-%02d %s\n" % (1 + k % 28, text))
-run("import", os.path.join(du, "seed.txt"), store=du)
-r = run("recall", "https://www.patreon.com/c/Alpha_Art", store=du)
-check(r.returncode == 0 and r.stdout.startswith("#0 "),
-      "normalized URL lookup should rank #0 first:\n" + r.stdout)
-r = run("recall", "https://www.furaffinity.net/user/newartist/ best download", store=du)
-check(r.returncode == 0 and r.stdout.startswith("#2 "),
-      "URL query must not be drowned by unrelated https:// memories:\n" + r.stdout)
-r = run("recall", "https://e621.net/posts?tags=tufty+hd", store=du)
-check(r.returncode == 0 and "#1 " in r.stdout and "keyword search" in r.stdout,
-      "URL with + in query params must use search mode:\n" + r.stdout + r.stderr)
-shutil.rmtree(du)
-shutil.rmtree(ds)
-
 
 shutil.rmtree(d2)
 shutil.rmtree(d)
