@@ -1266,25 +1266,19 @@ def next_nap(d, T, brief=False):
 
 # ---------------------------------------------------------------- search
 
-# `wake --for` and `recall <words>` rank raw memories against a text. The
-# keyword half is SQLite FTS5 (BM25) plus exact matching of identifiers; it
-# ships with Python and needs nothing else. If the two small ONNX models
-# below and numpy, onnxruntime and tokenizers are present, a dense int8
-# scan and a cross-encoder rerank join it. Any failure there falls back to
-# keywords: search helps a session start, it must never stop one.
-#
-# The index is a cache in <memory>/.search/, rebuilt from LOG.txt whenever it
-# does not match it. Deleting it loses nothing.
+# `wake --for` and `recall <words>` rank raw memories against a query. The
+# keyword half is SQLite FTS5 (BM25) plus verbatim identifier matching; it
+# ships with Python and needs nothing else. When the optional ONNX encoder
+# and numpy, onnxruntime, and tokenizers are installed, an int8 dense scan
+# joins it. Any failure falls back to keywords so search never blocks wake.
 SEARCH_DIR = ".search"
-ENCODER = "mdbr-leaf-ir"              # MongoDB/mdbr-leaf-ir@4262131b
-RERANKER = "ms-marco-TinyBERT-L-2-v2"  # Xenova/ms-marco-TinyBERT-L-2-v2@b76bb5e1
+ENCODER = "mdbr-leaf-ir"  # MongoDB/mdbr-leaf-ir@4262131b
 ONNX = "onnx/model_quantized.onnx"
-DIMS = 384  # the encoder's Matryoshka head: its first 384 of 768 dimensions
+DIMS = 384  # encoder's Matryoshka prefix (384 of 768 dims)
 QUERY_PROMPT = "Represent this sentence for searching relevant passages: "
-THREADS = 2  # the VMs this runs on are small; more threads buy little
+THREADS = 2  # VMs are small; more threads buy little
 EMBED_BATCH = 32
-EMBED_SECONDS = 2.0  # what one search may spend embedding unindexed memories
-RERANK_TOP = 24
+EMBED_SECONDS = 2.0  # per-call budget for embedding unindexed memories
 RECALL_HITS = 20
 TOOL_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -1300,8 +1294,6 @@ why will with would you your yours
 """.split())
 
 WORD = re.compile(r"\w+", re.UNICODE)
-# An identifier is a token a person would grep for: a path, a file, a flag, a
-# ticker, a number, snake_case or CamelCase. Search matches it verbatim.
 IDENT = re.compile(r"[^\s\"'`()\[\]{}<>,;]+")
 IDENT_SHAPE = re.compile(r"[._/:#@=-]|\d|[a-z][A-Z]|^[A-Z]{3,}$")
 URL_RE = re.compile(r"https?://[^\s\"'`()\[\]{}<>,;]+", re.I)
@@ -1316,71 +1308,54 @@ URL_QUERY_KEEP = frozenset("tags tag q query search s artist user id".split())
 
 
 def _parse_url(raw):
-    """Extract (clean_words, exact_idents) from an http(s) URL so scheme and
-    routing boilerplate never poison BM25 or embeddings while normalized host
-    and path identifiers still match verbatim."""
+    """Extract (words, idents) from an http(s) URL, dropping scheme/routing
+    noise while keeping normalized host/path identifiers verbatim."""
     from urllib.parse import parse_qs, unquote, urlsplit
     u = urlsplit(raw.rstrip(".:!?,;)"))
-    host = (u.netloc or "").lower()
-    if host.startswith("www."):
-        host = host[4:]
-    elif host.startswith("m."):
-        host = host[2:]
-    host_no_port = host.split(":")[0]
+    host = re.sub(r"^(?:www|m)\.", "", (u.netloc or "").lower())
     path = unquote(u.path).strip("/")
-    norm_full = (host + "/" + path).rstrip("/").lower() if host else ""
     words, idents = [], []
-    if norm_full and "/" in norm_full:
-        idents.append(norm_full)
     if host and "." in host:
+        if path:
+            idents.append((host + "/" + path).lower())
         idents.append(host)
-        if host != host_no_port:
-            idents.append(host_no_port)
-    for part in re.split(r"[.:-]", host):
-        if len(part) >= 2 and part not in URL_HOST_NOISE and part not in STOPWORDS:
-            words.append(part)
+        if ":" in host:
+            idents.append(host.split(":")[0])
+    words += [p for p in re.split(r"[.:-]", host)
+              if len(p) >= 2 and p not in URL_HOST_NOISE and p not in STOPWORDS]
     segs = [s for s in path.split("/") if s]
-    if (len(segs) >= 2 and segs[0].lower() not in URL_PATH_NOISE
-            and segs[1].lower() not in URL_PATH_NOISE):
+    if len(segs) >= 2 and not ({segs[0].lower(), segs[1].lower()} & URL_PATH_NOISE):
         pair = ("%s/%s" % (segs[0], segs[1])).lower()
-        if len(pair) >= 5 and pair not in idents:
+        if len(pair) >= 5:
             idents.append(pair)
     for seg in segs:
         sl = seg.lower()
         if sl in URL_PATH_NOISE:
             continue
-        if (re.fullmatch(r"\d{5,}", sl)
-                or re.fullmatch(r"[bB]0[a-zA-Z0-9]{8}", seg)
-                or re.fullmatch(r"\d{4}\.\d{4,5}", sl)
+        if (re.fullmatch(r"\d{4,}(?:\.\d+)?", sl)
                 or (len(sl) >= 16 and re.search(r"\d", sl)
-                    and re.search(r"[a-z]", sl) and "-" not in sl
-                    and "_" not in sl)):
+                    and re.search(r"[a-z]", sl) and not re.search(r"[-_]", sl))):
             idents.append(sl)
             continue
-        for tok in WORD.findall(sl):
-            if (tok not in URL_PATH_NOISE and tok not in STOPWORDS
-                    and (len(tok) >= 2 or tok.isdigit())):
-                words.append(tok)
+        words += [t for t in WORD.findall(sl)
+                  if t not in URL_PATH_NOISE and t not in STOPWORDS
+                  and (len(t) >= 2 or t.isdigit())]
         if IDENT_SHAPE.search(seg) and len(sl) >= 3:
             idents.append(sl)
-    if u.query:
-        for k, vals in parse_qs(u.query, keep_blank_values=False).items():
-            if k.lower() in URL_QUERY_KEEP:
-                for val in vals:
-                    for tok in WORD.findall(val.lower()):
-                        if tok not in STOPWORDS and len(tok) >= 2:
-                            words.append(tok)
-                    vl = val.strip().lower()
-                    if len(vl) >= 3 and IDENT_SHAPE.search(val):
-                        idents.append(vl)
+    for k, vals in parse_qs(u.query).items():
+        if k.lower() in URL_QUERY_KEEP:
+            for val in vals:
+                words += [t for t in WORD.findall(val.lower())
+                          if len(t) >= 2 and t not in STOPWORDS]
+                vl = val.strip().lower()
+                if len(vl) >= 3 and IDENT_SHAPE.search(val):
+                    idents.append(vl)
     return words, idents
 
 
-def clean_query(text):
-    """Parse http(s) URLs out of `text`, returning
-    (cleaned_text_for_embeddings, url_words, url_idents)."""
-    if not URL_RE.search(text):
-        return text, [], []
+def search_terms(text):
+    """Return (words, idents, cleaned_text) for FTS5, literal matching, and
+    dense encoding."""
     url_words, url_idents = [], []
 
     def repl(match):
@@ -1389,86 +1364,53 @@ def clean_query(text):
         url_idents.extend(ids)
         return " " + " ".join(dict.fromkeys(w)) + " "
 
-    cleaned = " ".join(URL_RE.sub(repl, text).split())
-    return cleaned or text, url_words, url_idents
-
-
-def search_terms(text):
-    """The words of a query, as FTS5 phrases, and its identifiers, lowered."""
-    cleaned, url_words, url_idents = clean_query(text)
-    words, seen = [], set()
-    for w in WORD.findall(cleaned.lower()) + url_words:
-        if w in STOPWORDS or w in seen or len(w) < 2 and not w.isdigit():
-            continue
-        seen.add(w)
-        words.append(w)
-    idents = []
-    for t in IDENT.findall(cleaned):
-        t = t.strip(".:!?")
-        if len(t) >= 3 and IDENT_SHAPE.search(t) and t.lower() not in idents:
-            idents.append(t.lower())
-    for t in url_idents:
-        if t not in idents:
-            idents.append(t)
-    return words[:64], idents[:16]
+    cleaned = " ".join(URL_RE.sub(repl, text).split()) if URL_RE.search(text) else text
+    cleaned = cleaned or text
+    words = list(dict.fromkeys(
+        w for w in WORD.findall(cleaned.lower()) + url_words
+        if w not in STOPWORDS and (len(w) >= 2 or w.isdigit())))
+    idents = list(dict.fromkeys(
+        [t.strip(".:!?").lower() for t in IDENT.findall(cleaned)
+         if len(t.strip(".:!?")) >= 3 and IDENT_SHAPE.search(t.strip(".:!?"))]
+        + url_idents))
+    return words[:64], idents[:16], cleaned
 
 
 def looks_like_regex(s):
-    """Whether `recall` was handed a pattern rather than words. Parentheses
-    and a question mark are common in prose and error messages, so they do
-    not count; a dot matches itself, so a filename reads the same both ways.
-    A URL is always a search query unless --regex is given. A date or an id
-    has no words to rank: it is grepped as well."""
+    """Whether `recall` was handed a pattern rather than words. A URL is
+    always a search query unless --regex is given."""
     if URL_RE.search(s):
         return False
     return bool(re.search(r"[\\^$*+\[\]{}|]|\(\?", s)
                 or not re.search(r"[^\W\d_]{2}", s))
 
 
-def _models_dir():
-    return expand(os.environ.get("OPTMEM_MODELS")
-                  or os.path.join(TOOL_DIR, "models"))
-
-
-def _model_files(m):
-    return [os.path.join(m, ENCODER, "tokenizer.json"),
-            os.path.join(m, ENCODER, ONNX),
-            os.path.join(m, ENCODER, ONNX + "_data"),
-            os.path.join(m, RERANKER, ONNX)]
-
-
 def _import_ml():
-    """(numpy, onnxruntime, tokenizers), or None. A venv next to the tool is
-    searched first: the system Python rarely may install packages itself."""
-    venv = expand(os.environ.get("OPTMEM_VENV")
-                  or os.path.join(TOOL_DIR, "venv"))
+    """Import (numpy, onnxruntime, tokenizers) from $OPTMEM_VENV or sys.path,
+    silencing ORT's hardware-probe stderr warnings."""
+    venv = expand(os.environ.get("OPTMEM_VENV") or os.path.join(TOOL_DIR, "venv"))
     for sp in (os.path.join(venv, "lib", "python%d.%d" % sys.version_info[:2],
                             "site-packages"),
                os.path.join(venv, "Lib", "site-packages")):
         if os.path.isdir(sp) and sp not in sys.path:
             sys.path.insert(0, sp)
-    # onnxruntime prints hardware-probe warnings to fd 2 as it loads, and an
-    # agent would read them as part of its memory.
     sys.stderr.flush()
     saved, null = os.dup(2), os.open(os.devnull, os.O_WRONLY)
     try:
         os.dup2(null, 2)
-        import numpy
-        import onnxruntime
-        import tokenizers
+        import numpy, onnxruntime, tokenizers
         onnxruntime.set_default_logger_severity(3)
+        return numpy, onnxruntime, tokenizers
     except Exception:
         return None
     finally:
         os.dup2(saved, 2)
         os.close(saved)
         os.close(null)
-    return numpy, onnxruntime, tokenizers
 
 
 class Models:
-    """The encoder and reranker of Fleetlog's hybrid search, run the same way
-    so the two stay comparable."""
+    """Fleetlog's ONNX encoder (mdbr-leaf-ir), outputting 384-d int8 vectors."""
 
     def __init__(self, m, np, ort, tok):
         self.np = np
@@ -1476,76 +1418,47 @@ class Models:
         opts.intra_op_num_threads = THREADS
         opts.inter_op_num_threads = 1
         opts.log_severity_level = 3
-
-        # Both models split text the same way (bert-base-uncased WordPiece,
-        # the same vocabulary and normalizer), so one tokenizer serves both:
-        # tokenizers 1.x spends ~20 ms compiling each one.
         t = tok.Tokenizer.from_file(os.path.join(m, ENCODER, "tokenizer.json"))
-        # The file pads and cuts every text to 128 tokens; we do both.
-        if hasattr(t, "compile"):  # tokenizers 1.x: compile, then encode
+        if hasattr(t, "compile"):  # tokenizers 1.x
             c = t.compile()
-
-            def ids(text):
-                return c.encode(text, add_special_tokens=False,
-                                padding=None, truncation=None).ids
-        else:
+            self._tok = lambda s: c.encode(
+                s, add_special_tokens=False, padding=None, truncation=None).ids
+        else:  # tokenizers 0.x
             t.no_padding()
             t.no_truncation()
-
-            def ids(text):
-                return t.encode(text, add_special_tokens=False).ids
-
-        def load(name):
-            s = ort.InferenceSession(os.path.join(m, name, ONNX), opts,
-                                     providers=["CPUExecutionProvider"])
-            return ids, s, {i.name for i in s.get_inputs()}
-        self.enc = load(ENCODER)
-        self.rr = load(RERANKER)
-        # Vectors in the cache are only good for the encoder that made them.
+            self._tok = lambda s: t.encode(s, add_special_tokens=False).ids
+        self.sess = ort.InferenceSession(
+            os.path.join(m, ENCODER, ONNX), opts, providers=["CPUExecutionProvider"])
+        self.inputs = {i.name for i in self.sess.get_inputs()}
         self.tag = "%s:%d" % (ENCODER, os.path.getsize(
             os.path.join(m, ENCODER, ONNX + "_data")))
 
-    @staticmethod
-    def _ids(model, text, n):
-        return list(model[0](text))[:n]
-
-    def _run(self, model, rows, output):
-        """rows: (token ids, where token type 1 starts)."""
-        np = self.np
-        width = max(len(r) for r, _ in rows)
-        ids = np.zeros((len(rows), width), np.int64)
-        mask, types = np.zeros_like(ids), np.zeros_like(ids)
-        for i, (r, split) in enumerate(rows):
-            ids[i, :len(r)], mask[i, :len(r)], types[i, split:len(r)] = r, 1, 1
-        feeds = {"input_ids": ids, "attention_mask": mask}
-        if "token_type_ids" in model[2]:
-            feeds["token_type_ids"] = types
-        return model[1].run([output], feeds)[0]
-
     def embed(self, texts):
-        """Unit vectors as int8 rows, value*127: a dot product of two is
-        their cosine times 127^2."""
+        """Unit vectors as int8 rows (value*127); dot product = cosine * 127^2."""
         np = self.np
-        rows = [[101] + self._ids(self.enc, t, 126) + [102] for t in texts]
-        out = self._run(self.enc, [(r, len(r)) for r in rows],
-                        "sentence_embedding")[:, :DIMS]
+        rows = [[101] + list(self._tok(t))[:126] + [102] for t in texts]
+        width = max(len(r) for r in rows)
+        ids = np.zeros((len(rows), width), np.int64)
+        mask = np.zeros_like(ids)
+        for i, r in enumerate(rows):
+            ids[i, :len(r)], mask[i, :len(r)] = r, 1
+        feeds = {"input_ids": ids, "attention_mask": mask}
+        if "token_type_ids" in self.inputs:
+            feeds["token_type_ids"] = np.zeros_like(ids)
+        out = self.sess.run(["sentence_embedding"], feeds)[0][:, :DIMS]
         norm = np.linalg.norm(out, axis=1, keepdims=True)
         norm[norm == 0] = 1
         return np.clip(np.rint(out / norm * 127), -127, 127).astype(np.int8)
 
-    def rerank(self, query, docs):
-        """A relevance logit per doc. The first separator is the query's."""
-        prefix = [101] + self._ids(self.rr, query, 48) + [102]
-        rows = [(prefix + self._ids(self.rr, doc, 127 - len(prefix)) + [102],
-                 len(prefix)) for doc in docs]
-        return [float(x) for x in self._run(self.rr, rows, "logits")[:, 0]]
-
 
 def load_models():
-    """The models, or None when they or their packages are not installed."""
-    m = _models_dir()
-    if not all(os.path.isfile(f) for f in _model_files(m)):
-        return None  # a stat each: the common case costs nothing
+    """Load the encoder, or return None when models or ML packages are absent."""
+    m = expand(os.environ.get("OPTMEM_MODELS") or os.path.join(TOOL_DIR, "models"))
+    need = (os.path.join(m, ENCODER, "tokenizer.json"),
+            os.path.join(m, ENCODER, ONNX),
+            os.path.join(m, ENCODER, ONNX + "_data"))
+    if not all(os.path.isfile(f) for f in need):
+        return None
     ml = _import_ml()
     if ml is None:
         return None
@@ -1555,41 +1468,26 @@ def load_models():
         return None
 
 
-def _fts5():
-    import sqlite3
-    try:
-        sqlite3.connect(":memory:").execute(
-            "CREATE VIRTUAL TABLE t USING fts5(x)")
-        return True
-    except sqlite3.Error:
-        return False
-
-
 class Index:
-    """FTS5 over every memory, and the dense vectors once computed. Synced
-    from LOG.txt by length, and checked by the digest of its last record:
-    a log that is not the one indexed is indexed again from scratch."""
+    """SQLite FTS5 + int8 vector cache in <memory>/.search/index.sqlite,
+    synced from LOG.txt by length and last-record SHA-1 digest."""
 
     def __init__(self, d, memory=False):
         import sqlite3
-        self.d, self.sql = d, sqlite3
-        self.fts = _fts5()
+        self.d, self.sql, self.db = d, sqlite3, None
         path = os.path.join(d, SEARCH_DIR, "index.sqlite")
-        self.db = None
-        for attempt in range(0 if memory else 2):
+        for _ in range(0 if memory else 2):
             try:
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 self.db = self._open(path)
                 break
-            except sqlite3.OperationalError:
-                break  # unwritable, or locked too long: index in memory
+            except (sqlite3.OperationalError, OSError):
+                break  # unwritable or locked: fall back to :memory:
             except sqlite3.DatabaseError:
-                try:  # not a database: a cache, so start it again
-                    os.remove(path)
+                try:
+                    os.remove(path)  # corrupt cache: rebuild
                 except OSError:
                     break
-            except OSError:
-                break
         self.persistent = self.db is not None
         if self.db is None:
             self.db = self._open(":memory:")
@@ -1597,11 +1495,9 @@ class Index:
     def _open(self, path):
         db = self.sql.connect(path, timeout=30, isolation_level=None)
         db.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v)")
-        db.execute("CREATE TABLE IF NOT EXISTS vec(id INTEGER PRIMARY KEY, "
-                   "v BLOB NOT NULL)")
-        if self.fts:
-            db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5("
-                       "text, tokenize='porter unicode61 remove_diacritics 2')")
+        db.execute("CREATE TABLE IF NOT EXISTS vec(id INTEGER PRIMARY KEY, v BLOB NOT NULL)")
+        db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5("
+                   "text, tokenize='porter unicode61 remove_diacritics 2')")
         return db
 
     def meta(self, k):
@@ -1618,8 +1514,6 @@ class Index:
             return hashlib.sha1(f.read(LOG_REC)).hexdigest()
 
     def sync(self):
-        """Index every memory the log holds. Concurrent sessions queue on
-        SQLite's write lock, and the second finds nothing left to do."""
         n = log_len(self.d)
         if int(self.meta("n") or 0) == n and (
                 not n or self.meta("digest") == self._digest(n - 1)):
@@ -1630,9 +1524,8 @@ class Index:
             if have > n or have and self.meta("digest") != self._digest(have - 1):
                 have = 0
                 self.db.execute("DELETE FROM vec")
-                if self.fts:
-                    self.db.execute("DELETE FROM fts")
-            if self.fts and have < n:
+                self.db.execute("DELETE FROM fts")
+            if have < n:
                 self.db.executemany(
                     "INSERT INTO fts(rowid, text) VALUES (?,?)",
                     ((i, text) for i, _, text in log_slice(self.d, have, n)))
@@ -1646,16 +1539,15 @@ class Index:
         return n
 
     def embed_backlog(self, models, T, seconds):
-        """Embed memories [0,T) that have no vector yet, oldest first, for at
-        most `seconds`. The first search on a big memory pays the backlog in
-        slices; after that each new memory costs a few milliseconds."""
         import time
         if self.meta("model") != models.tag:
             self.db.execute("BEGIN IMMEDIATE")
             self.db.execute("DELETE FROM vec")
             self._set("model", models.tag)
             self.db.execute("COMMIT")
-        start, stop = self.vectors_end(), time.monotonic() + seconds
+        row = self.db.execute("SELECT max(id) FROM vec").fetchone()
+        start = 0 if row[0] is None else row[0] + 1
+        stop = time.monotonic() + seconds
         while start < T and time.monotonic() < stop:
             rows = log_slice(self.d, start, min(T, start + EMBED_BATCH))
             vecs = models.embed([text for _, _, text in rows])
@@ -1666,10 +1558,6 @@ class Index:
             self.db.execute("COMMIT")
             start += len(rows)
 
-    def vectors_end(self):
-        row = self.db.execute("SELECT max(id) FROM vec").fetchone()
-        return 0 if row[0] is None else row[0] + 1
-
     def vectors(self, np, T):
         rows = self.db.execute("SELECT id, v FROM vec WHERE id<? ORDER BY id",
                                (T,)).fetchall()
@@ -1678,51 +1566,21 @@ class Index:
         return ids, mat.reshape(len(rows), DIMS)
 
     def keywords(self, words, T):
-        """[(id, score)] by BM25, best first: any word may match."""
         if not words:
             return []
-        if not self.fts:
-            return bm25_scan(self.d, words, T)
         expr = " OR ".join('"%s"' % w for w in words)
         return [(i, -s) for i, s in self.db.execute(
             "SELECT rowid, bm25(fts) FROM fts WHERE fts MATCH ? AND rowid<? "
             "ORDER BY rank LIMIT 200", (expr, T))]
 
     def literal(self, needle, T):
-        """Ids of the memories that hold `needle` (lowered) verbatim."""
-        if not self.fts:
-            return [i for i, _, text in log_scan(self.d)
-                    if i < T and needle in text.lower()]
         return [i for (i,) in self.db.execute(
             "SELECT rowid FROM fts WHERE rowid<? AND instr(lower(text), ?)>0",
             (T, needle))]
 
 
-def bm25_scan(d, words, T, k1=1.2, b=0.75):
-    """BM25 in plain Python, for a Python whose SQLite lacks FTS5."""
-    want, df, docs, total, n = set(words), Counter(), [], 0, 0
-    for i, _, text in log_scan(d):
-        if i >= T:
-            break
-        toks = WORD.findall(text.lower())
-        n, total = n + 1, total + len(toks)
-        tf = Counter(t for t in toks if t in want)
-        if tf:
-            df.update(tf.keys())
-            docs.append((i, len(toks), tf))
-    avg = total / max(n, 1)
-    out = []
-    for i, length, tf in docs:
-        s = sum(math.log(1 + (n - df[w] + 0.5) / (df[w] + 0.5)) * c * (k1 + 1)
-                / (c + k1 * (1 - b + b * length / avg)) for w, c in tf.items())
-        out.append((i, s))
-    out.sort(key=lambda x: -x[1])
-    return out[:200]
-
-
 def _ranked(scores, weight, step):
-    """Fleetlog's rank fusion: half the score relative to the best, half a
-    decaying bonus for the rank itself."""
+    """Rank fusion: half normalized score, half decaying rank bonus."""
     out, best = {}, scores[0][1] if scores else 0
     for rank, (i, s) in enumerate(scores):
         out[i] = weight * (0.5 * (s / best if best > 0 else 0)
@@ -1731,28 +1589,21 @@ def _ranked(scores, weight, step):
 
 
 def search(d, query, T, limit, skip=(), backfill=True):
-    """The memories among [0,T) that best match `query`, best first, as
-    ([(id, score)], engine, literal) -- literal is how many hold the query
-    verbatim. Ids in `skip` are already in front of the reader."""
+    """Best-matching memories in [0,T) as ([(id, score)], engine, literal)."""
     import sqlite3
     try:
-        return _search(Index(d), d, query, T, limit, skip, backfill)
+        return _search(Index(d), query, T, limit, skip, backfill)
     except sqlite3.Error:
-        # The cache on disk failed mid-search (read-only, malformed): the
-        # log is the truth, and an index of it in memory takes ~20 ms.
-        return _search(Index(d, memory=True), d, query, T, limit, skip, False)
+        return _search(Index(d, memory=True), query, T, limit, skip, False)
 
 
-def _search(idx, d, query, T, limit, skip, backfill):
-    words, idents = search_terms(query)
-    query, _, _ = clean_query(query)
-    phrase = " ".join(query.lower().split())
+def _search(idx, query, T, limit, skip, backfill):
+    words, idents, cleaned = search_terms(query)
+    phrase = " ".join(cleaned.lower().split())
     try:
         idx.sync()
         score = Counter()
-        lexical = idx.keywords(words, T)
-        score.update(_ranked(lexical, 0.6 if idents else 0.25, 0.15))
-        # The exact matches: identifiers, then the whole query when short.
+        score.update(_ranked(idx.keywords(words, T), 0.6 if idents else 0.25, 0.15))
         literal = 0
         for t in idents:
             for i in idx.literal(t, T):
@@ -1769,30 +1620,19 @@ def _search(idx, d, query, T, limit, skip, backfill):
             try:
                 if backfill and idx.persistent:
                     idx.embed_backlog(models, T, EMBED_SECONDS)
-                engine = dense(idx, models, query, T, skip, score) or engine
+                engine = dense(idx, models, cleaned, T, skip, score) or engine
             except Exception:
                 pass
         for i in skip:
             score.pop(i, None)
         top = sorted(score.items(), key=lambda x: (-x[1], -x[0]))
-        if engine == "hybrid" and len(top) > 1:
-            try:
-                head = top[:RERANK_TOP]
-                logits = models.rerank(query, [
-                    log_get(d, i)[2] for i, _ in head])
-                head = [(i, s + 0.35 / (1 + math.exp(-max(-20, min(20, x)))))
-                        for (i, s), x in zip(head, logits)]
-                head.sort(key=lambda x: (-x[1], -x[0]))
-                top = head + top[RERANK_TOP:]
-            except Exception:
-                pass
         return top[:limit], engine, literal
     finally:
         idx.db.close()
 
 
 def dense(idx, models, query, T, skip, score):
-    """Add the 100 nearest vectors to `score`. 'hybrid' if it ran."""
+    """Add the 100 nearest int8 vectors to `score`. Returns 'hybrid' if run."""
     np = models.np
     ids, mat = idx.vectors(np, T)
     if not len(ids):
@@ -1801,8 +1641,7 @@ def dense(idx, models, query, T, skip, score):
     cos = (mat.astype(np.float32) @ q) / (127.0 * 127.0)
     if skip:
         cos[np.isin(ids, np.fromiter(skip, np.int64))] = -1
-    top = np.argsort(-cos)[:100]
-    for rank, j in enumerate(top):
+    for rank, j in enumerate(np.argsort(-cos)[:100]):
         if cos[j] > 0:
             score[int(ids[j])] += float(cos[j]) + 0.05 / (11 + rank)
     return "hybrid"

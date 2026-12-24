@@ -1007,7 +1007,7 @@ check(r.stdout.rstrip().endswith("You are awake."), "wake broke after re-init")
 # ---- search: `recall <words>` and `wake --for` -------------------------
 
 # the query parser: words for BM25, identifiers matched verbatim
-w_, i_ = cli.search_terms("Fix the cull sync.py OOM in ts/src/rotation, PR #322 and GALLERY_LAYOUT")
+w_, i_, _ = cli.search_terms("Fix the cull sync.py OOM in ts/src/rotation, PR #322 and GALLERY_LAYOUT")
 check("the" not in w_ and "cull" in w_ and "sync" in w_ and "322" in w_,
       "search_terms words: %r" % w_)
 check({"sync.py", "ts/src/rotation", "#322", "gallery_layout", "oom"} <= set(i_),
@@ -1021,19 +1021,19 @@ for text, regex in (("kill|pid", True), ("^#7 ", True), (r"a\.b", True),
           "looks_like_regex(%r) should be %s" % (text, regex))
 
 # URL parsing: drop scheme/routing boilerplate, keep site/slug/query words and normalized identifiers
-uw_, ui_ = cli.search_terms("Check https://www.furaffinity.net/user/feliciaevans/ best source")
+uw_, ui_, _ = cli.search_terms("Check https://www.furaffinity.net/user/feliciaevans/ best source")
 check(not ({"https", "www", "net", "user"} & set(uw_)),
       "URL boilerplate leaked into words: %r" % uw_)
 check({"furaffinity", "feliciaevans", "best", "source"} <= set(uw_),
       "URL words missing site/slug: %r" % uw_)
 check({"furaffinity.net/user/feliciaevans", "furaffinity.net"} <= set(ui_),
       "URL normalized identifiers missing: %r" % ui_)
-uw2_, ui2_ = cli.search_terms("https://github.com/VanTanev/OptMem/pull/14 and https://e621.net/posts?tags=kestrel+rating:s")
+uw2_, ui2_, _ = cli.search_terms("https://github.com/VanTanev/OptMem/pull/14 and https://e621.net/posts?tags=kestrel+rating:s")
 check({"github", "vantanev", "optmem", "e621", "kestrel"} <= set(uw2_) and "pull" not in uw2_,
       "GitHub/query URL words: %r" % uw2_)
 check({"github.com/vantanev/optmem/pull/14", "vantanev/optmem", "e621.net"} <= set(ui2_),
       "GitHub/query URL identifiers: %r" % ui2_)
-uw3_, ui3_ = cli.search_terms("https://arxiv.org/abs/2611.21596")
+uw3_, ui3_, _ = cli.search_terms("https://arxiv.org/abs/2611.21596")
 check("arxiv" in uw3_ and "2611" not in uw3_ and "2611.21596" in ui3_,
       "opaque/arXiv ID should be ident only: words=%r idents=%r" % (uw3_, ui3_))
 
@@ -1202,17 +1202,6 @@ if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0:
     finally:
         os.chmod(os.path.dirname(db_), 0o755)
         os.chmod(db_, 0o644)
-# a Python without FTS5 ranks in plain Python
-saved_fts = cli._fts5
-cli._fts5 = lambda: False
-try:
-    r = run("recall", "other life 11", store=ds)
-    check(r.returncode == 0 and "#11 " in r.stdout.splitlines()[0]
-          and "keyword search" in r.stdout,
-          "search without FTS5 failed: " + r.stdout + r.stderr)
-finally:
-    cli._fts5 = saved_fts
-
 # parallel sessions build the index together without stepping on each other
 shutil.rmtree(os.path.join(ds, ".search"))
 procs = [subprocess.Popen(memo + ["recall", "other life 3"], stdout=subprocess.PIPE,
@@ -1246,7 +1235,6 @@ except ImportError:
 if np_ is not None:
     class FakeModels:
         tag, np = "fake", np_
-        calls = []
 
         def embed(self, texts):
             out = np_.zeros((len(texts), cli.DIMS), np_.float32)
@@ -1257,16 +1245,12 @@ if np_ is not None:
             n[n == 0] = 1
             return np_.rint(out / n * 127).astype(np_.int8)
 
-        def rerank(self, query, docs):
-            self.calls.append(len(docs))
-            return [float("life" in d_) for d_ in docs]
     fake = FakeModels()
     cli.load_models = lambda: fake
     try:
         r = run("recall", "other life 17", store=ds)
         check("hybrid search" in r.stdout and "#17 " in r.stdout,
               "hybrid search failed: " + r.stdout + r.stderr)
-        check(fake.calls and max(fake.calls) <= cli.RERANK_TOP, "rerank was not bounded")
         import sqlite3
         n_vec = sqlite3.connect(os.path.join(ds, ".search", "index.sqlite")).execute(
             "SELECT count(*) FROM vec").fetchone()[0]

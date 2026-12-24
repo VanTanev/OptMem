@@ -11,7 +11,7 @@ It keeps the intent of the original author and adds some fixes:
 - A nap distills by a ranked keep order.
 - Default `wake` is 160 lines (~12k–17k tokens), and Antigravity sessions hand long `wake` and `recall` output through a temp file for `read_file` so middle-truncation does not drop lines.
 - A memory that contains a line separator stays one line, and `wake` rebuilds a torn summary.
-- `wake --for '<task>'` and `recall <words>` rank memories by local search: SQLite FTS5 always, plus two small ONNX models when they are installed. See [Search](#search).
+- `wake --for '<task>'` and `recall <words>` rank memories by local search: SQLite FTS5 always, plus a small ONNX encoder when installed. See [Search](#search).
 
 ![how OptMem works](anim/optmem.gif)
 
@@ -53,7 +53,7 @@ background.
     TREE/       the summaries: a cache, rebuildable from the log alone
     .search/    the search index: a cache, rebuilt from the log when it differs
     config      the sizes, written by `memo config`
-  models/       optional: the two ONNX models of semantic search
+  models/       optional: the ONNX encoder for semantic search
   venv/         optional: numpy, onnxruntime and tokenizers for them
 ```
 
@@ -87,22 +87,20 @@ Both commands rank memories in one of two ways:
 - **Keyword search** needs only Python.
   It ranks memories with SQLite FTS5 (BM25, Porter stemming) and adds a bonus for each identifier of the query that a memory holds verbatim, such as `sync.py`, `#322` or `GALLERY_LAYOUT`.
   On a 1,920-memory store, a query takes about 2 ms.
-- **Hybrid search** adds a dense scan and a rerank when the models and their packages are installed.
-  The encoder is [`MongoDB/mdbr-leaf-ir`](https://huggingface.co/MongoDB/mdbr-leaf-ir) at revision `4262131b`, and the reranker is [`Xenova/ms-marco-TinyBERT-L-2-v2`](https://huggingface.co/Xenova/ms-marco-TinyBERT-L-2-v2) at revision `b76bb5e1`.
+- **Hybrid search** adds a dense scan when the encoder model and its packages are installed.
+  The encoder is [`MongoDB/mdbr-leaf-ir`](https://huggingface.co/MongoDB/mdbr-leaf-ir) at revision `4262131b`.
   Each memory has a 384-dimension int8 vector, and the scan reads all of them, without an ANN index.
-  The reranker scores the best 24 candidates.
-  A cold `recall` or `wake --for` takes about 0.2 s on an i7-14700K VM, and most of that is loading numpy, onnxruntime and the models.
+  A cold `recall` or `wake --for` takes about 0.2 s on an idle i7-14700K VM, and most of that is loading numpy, onnxruntime, and the encoder.
 
-If the models, the packages or a model run fails, search falls back to keywords.
+If the model, the packages, or an inference run fails, search falls back to keywords.
 Search never stops a `wake --for`.
 
-To enable hybrid search, put the files of both models at these paths, or set `$OPTMEM_MODELS` to a folder with the same layout:
+To enable hybrid search, put the encoder files at these paths, or set `$OPTMEM_MODELS` to a folder with the same layout:
 
 ```
 ~/.optmem/models/mdbr-leaf-ir/tokenizer.json
 ~/.optmem/models/mdbr-leaf-ir/onnx/model_quantized.onnx
 ~/.optmem/models/mdbr-leaf-ir/onnx/model_quantized.onnx_data
-~/.optmem/models/ms-marco-TinyBERT-L-2-v2/onnx/model_quantized.onnx
 ```
 
 Then install the packages for the Python that runs `memo`, or into a venv at `~/.optmem/venv` (or `$OPTMEM_VENV`):
@@ -113,7 +111,6 @@ python3 -m venv ~/.optmem/venv
 ```
 
 The venv must use the same Python version as `memo`.
-Both models use the same bert-base-uncased tokenizer, so `memo` reads only the encoder's `tokenizer.json`.
 
 `.search/index.sqlite` holds the index.
 A search adds each new memory to the index, and checks the digest of the last indexed record to catch a log that was replaced.
