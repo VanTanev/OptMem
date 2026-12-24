@@ -1014,9 +1014,28 @@ check({"sync.py", "ts/src/rotation", "#322", "gallery_layout", "oom"} <= set(i_)
       "search_terms identifiers: %r" % i_)
 for text, regex in (("kill|pid", True), ("^#7 ", True), (r"a\.b", True),
                     ("2020-01-02", True), ("#1234", True), ("spawn uv ENOENT", False),
-                    ("what broke (sync.py)?", False), ("sync.py", False)):
+                    ("what broke (sync.py)?", False), ("sync.py", False),
+                    ("https://e621.net/posts?tags=foo+bar", False),
+                    ("https://example.org/user/alice/", False)):
     check(cli.looks_like_regex(text) == regex,
           "looks_like_regex(%r) should be %s" % (text, regex))
+
+# URL parsing: drop scheme/routing boilerplate, keep site/slug/query words and normalized identifiers
+uw_, ui_ = cli.search_terms("Check https://www.furaffinity.net/user/feliciaevans/ best source")
+check(not ({"https", "www", "net", "user"} & set(uw_)),
+      "URL boilerplate leaked into words: %r" % uw_)
+check({"furaffinity", "feliciaevans", "best", "source"} <= set(uw_),
+      "URL words missing site/slug: %r" % uw_)
+check({"furaffinity.net/user/feliciaevans", "furaffinity.net"} <= set(ui_),
+      "URL normalized identifiers missing: %r" % ui_)
+uw2_, ui2_ = cli.search_terms("https://github.com/VanTanev/OptMem/pull/14 and https://e621.net/posts?tags=kestrel+rating:s")
+check({"github", "vantanev", "optmem", "e621", "kestrel"} <= set(uw2_) and "pull" not in uw2_,
+      "GitHub/query URL words: %r" % uw2_)
+check({"github.com/vantanev/optmem/pull/14", "vantanev/optmem", "e621.net"} <= set(ui2_),
+      "GitHub/query URL identifiers: %r" % ui2_)
+uw3_, ui3_ = cli.search_terms("https://arxiv.org/abs/2611.21596")
+check("arxiv" in uw3_ and "2611" not in uw3_ and "2611.21596" in ui3_,
+      "opaque/arXiv ID should be ident only: words=%r idents=%r" % (uw3_, ui3_))
 
 ds = tempfile.mkdtemp(prefix="optmem-search-")
 with open(os.path.join(ds, "seed.txt"), "w") as f:
@@ -1276,6 +1295,28 @@ if MODELS_ENV:
     finally:
         os.environ["OPTMEM_MODELS"] = os.path.join(tempfile.gettempdir(),
                                                    "optmem-test-no-models")
+# URLs in a query match normalized host/path without being drowned by unrelated https:// memories
+du = tempfile.mkdtemp(prefix="optmem-url-")
+with open(os.path.join(du, "seed.txt"), "w") as f:
+    url_rows = [
+        "Artist alpha is archived at patreon.com/c/Alpha_Art via discord channel only",
+        "TuftBox paid feed lives at https://subscribestar.adult/tufty for two paid months",
+        "Download rule: never add furaffinity scraps, use camoufox for cloudflare",
+    ] + ["Show-me dashboard %d live at https://agents.tailnet.ts.net/page-%d/" % (k, k)
+         for k in range(15)]
+    for k, text in enumerate(url_rows):
+        f.write("2021-04-%02d %s\n" % (1 + k % 28, text))
+run("import", os.path.join(du, "seed.txt"), store=du)
+r = run("recall", "https://www.patreon.com/c/Alpha_Art", store=du)
+check(r.returncode == 0 and r.stdout.startswith("#0 "),
+      "normalized URL lookup should rank #0 first:\n" + r.stdout)
+r = run("recall", "https://www.furaffinity.net/user/newartist/ best download", store=du)
+check(r.returncode == 0 and r.stdout.startswith("#2 "),
+      "URL query must not be drowned by unrelated https:// memories:\n" + r.stdout)
+r = run("recall", "https://e621.net/posts?tags=tufty+hd", store=du)
+check(r.returncode == 0 and "#1 " in r.stdout and "keyword search" in r.stdout,
+      "URL with + in query params must use search mode:\n" + r.stdout + r.stderr)
+shutil.rmtree(du)
 shutil.rmtree(ds)
 
 

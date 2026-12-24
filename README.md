@@ -78,6 +78,8 @@ A bare `memo wake` does not search and is unchanged.
 
 `memo recall <words>` prints the 20 best matches, best first.
 `recall` treats its argument as a regex when it has regex syntax (`\ ^ $ * + [ ] { } |` or `(?`), or when it has no word of two letters, such as a date or an id.
+A query with an `http://` or `https://` URL always runs in search mode unless `--regex` is passed.
+Search parses URLs to drop scheme, TLD, and routing boilerplate (`https`, `www`, `user`, `posts`), keeps the site name, path slugs, and search query values as terms, and keeps normalized `host/path` and `owner/repo` strings as verbatim identifiers.
 Pass `--regex` or `--search` to choose the mode yourself.
 
 Both commands rank memories in one of two ways:
@@ -149,9 +151,11 @@ Without it you do not know who you are, or what was decided and tried.
 
 ### At startup: activating OptMem (mandatory)
 
-Run `~/.optmem/memo wake` bare, before any other tool call, in every session.
-If the session starts with a task, run `~/.optmem/memo wake --for '<the task in one sentence>'` instead: it adds the old memories that match the task.
-Bare means no pipe, no `head` or `tail`, and no redirect: all of its output must come into your context.
+Run `~/.optmem/memo wake` before any other tool call, in every session, choosing the form from the user's opening message:
+- **Specific task or question** (bug, feature, command, purchase, trip, account, recurring workflow): run `~/.optmem/memo wake --for '<query>'`. Write `<query>` as 4-10 concrete terms: the project or domain plus key nouns, tools, filenames, or error text. It prints a shorter recent cover plus the 20 best older matches.
+- **Open-ended, catch-up, status, or continuation** (no concrete topic yet): run `~/.optmem/memo wake` with no `--for`, which keeps the full 160-line recent arc.
+
+Always run it bare: no pipe, no `head` or `tail`, and no redirect, so all of its output enters your context.
 Then do exactly what it prints, to the end of its output.
 
 ### While working: register memories (mandatory)
@@ -178,13 +182,10 @@ Never edit or delete anything under `~/.optmem/memory`: the tool manages it.
 
 ### When you need an old memory: search, or navigate
 
-`~/.optmem/memo recall <words>` finds the memories that best match the words.
-`~/.optmem/memo recall --regex <regex>` lists every memory that matches, word for word.
-
-Your memories also form a binary tree: #0-1, #2-3 ... exist as one-line
-summaries, pairs of those as #0-3, and so on -- every `#a-b` line wake
-prints is one node of it. `~/.optmem/memo zoom <a-b>` opens a node into its
-two halves, down to the raw memories.
+When a subtopic, error, rule, preference, or older detail surfaces after waking (or when a shorter `--for` cover summarized a recent item you need verbatim):
+- `~/.optmem/memo recall <words>` returns the 20 best matches using hybrid search.
+- `~/.optmem/memo recall --regex <regex>` lists every memory matching a pattern, exact token, date, or ID.
+- `~/.optmem/memo zoom <a-b>` opens any `#a-b` tree summary node into its two halves, down to raw memories.
 
 ### If you're a subagent: skip everything above
 

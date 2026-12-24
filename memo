@@ -1304,21 +1304,112 @@ WORD = re.compile(r"\w+", re.UNICODE)
 # ticker, a number, snake_case or CamelCase. Search matches it verbatim.
 IDENT = re.compile(r"[^\s\"'`()\[\]{}<>,;]+")
 IDENT_SHAPE = re.compile(r"[._/:#@=-]|\d|[a-z][A-Z]|^[A-Z]{3,}$")
+URL_RE = re.compile(r"https?://[^\s\"'`()\[\]{}<>,;]+", re.I)
+URL_HOST_NOISE = frozenset(
+    "www m mobile en app old beta com net org io co tv adult gg bg de uk eu "
+    "gov edu".split())
+URL_PATH_NOISE = frozenset(
+    "user users u gallery galleries portal view posts post p status statuses "
+    "cw c channel channels d edit abs blob tree pull issues issue watch dp gp "
+    "product products r s v1 v2 v3 index html htm php asp main master".split())
+URL_QUERY_KEEP = frozenset("tags tag q query search s artist user id".split())
+
+
+def _parse_url(raw):
+    """Extract (clean_words, exact_idents) from an http(s) URL so scheme and
+    routing boilerplate never poison BM25 or embeddings while normalized host
+    and path identifiers still match verbatim."""
+    from urllib.parse import parse_qs, unquote, urlsplit
+    u = urlsplit(raw.rstrip(".:!?,;)"))
+    host = (u.netloc or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    elif host.startswith("m."):
+        host = host[2:]
+    host_no_port = host.split(":")[0]
+    path = unquote(u.path).strip("/")
+    norm_full = (host + "/" + path).rstrip("/").lower() if host else ""
+    words, idents = [], []
+    if norm_full and "/" in norm_full:
+        idents.append(norm_full)
+    if host and "." in host:
+        idents.append(host)
+        if host != host_no_port:
+            idents.append(host_no_port)
+    for part in re.split(r"[.:-]", host):
+        if len(part) >= 2 and part not in URL_HOST_NOISE and part not in STOPWORDS:
+            words.append(part)
+    segs = [s for s in path.split("/") if s]
+    if (len(segs) >= 2 and segs[0].lower() not in URL_PATH_NOISE
+            and segs[1].lower() not in URL_PATH_NOISE):
+        pair = ("%s/%s" % (segs[0], segs[1])).lower()
+        if len(pair) >= 5 and pair not in idents:
+            idents.append(pair)
+    for seg in segs:
+        sl = seg.lower()
+        if sl in URL_PATH_NOISE:
+            continue
+        if (re.fullmatch(r"\d{5,}", sl)
+                or re.fullmatch(r"[bB]0[a-zA-Z0-9]{8}", seg)
+                or re.fullmatch(r"\d{4}\.\d{4,5}", sl)
+                or (len(sl) >= 16 and re.search(r"\d", sl)
+                    and re.search(r"[a-z]", sl) and "-" not in sl
+                    and "_" not in sl)):
+            idents.append(sl)
+            continue
+        for tok in WORD.findall(sl):
+            if (tok not in URL_PATH_NOISE and tok not in STOPWORDS
+                    and (len(tok) >= 2 or tok.isdigit())):
+                words.append(tok)
+        if IDENT_SHAPE.search(seg) and len(sl) >= 3:
+            idents.append(sl)
+    if u.query:
+        for k, vals in parse_qs(u.query, keep_blank_values=False).items():
+            if k.lower() in URL_QUERY_KEEP:
+                for val in vals:
+                    for tok in WORD.findall(val.lower()):
+                        if tok not in STOPWORDS and len(tok) >= 2:
+                            words.append(tok)
+                    vl = val.strip().lower()
+                    if len(vl) >= 3 and IDENT_SHAPE.search(val):
+                        idents.append(vl)
+    return words, idents
+
+
+def clean_query(text):
+    """Parse http(s) URLs out of `text`, returning
+    (cleaned_text_for_embeddings, url_words, url_idents)."""
+    if not URL_RE.search(text):
+        return text, [], []
+    url_words, url_idents = [], []
+
+    def repl(match):
+        w, ids = _parse_url(match.group(0))
+        url_words.extend(w)
+        url_idents.extend(ids)
+        return " " + " ".join(dict.fromkeys(w)) + " "
+
+    cleaned = " ".join(URL_RE.sub(repl, text).split())
+    return cleaned or text, url_words, url_idents
 
 
 def search_terms(text):
     """The words of a query, as FTS5 phrases, and its identifiers, lowered."""
+    cleaned, url_words, url_idents = clean_query(text)
     words, seen = [], set()
-    for w in WORD.findall(text.lower()):
+    for w in WORD.findall(cleaned.lower()) + url_words:
         if w in STOPWORDS or w in seen or len(w) < 2 and not w.isdigit():
             continue
         seen.add(w)
         words.append(w)
     idents = []
-    for t in IDENT.findall(text):
+    for t in IDENT.findall(cleaned):
         t = t.strip(".:!?")
         if len(t) >= 3 and IDENT_SHAPE.search(t) and t.lower() not in idents:
             idents.append(t.lower())
+    for t in url_idents:
+        if t not in idents:
+            idents.append(t)
     return words[:64], idents[:16]
 
 
@@ -1326,7 +1417,10 @@ def looks_like_regex(s):
     """Whether `recall` was handed a pattern rather than words. Parentheses
     and a question mark are common in prose and error messages, so they do
     not count; a dot matches itself, so a filename reads the same both ways.
-    A date or an id has no words to rank: it is grepped as well."""
+    A URL is always a search query unless --regex is given. A date or an id
+    has no words to rank: it is grepped as well."""
+    if URL_RE.search(s):
+        return False
     return bool(re.search(r"[\\^$*+\[\]{}|]|\(\?", s)
                 or not re.search(r"[^\W\d_]{2}", s))
 
@@ -1651,6 +1745,7 @@ def search(d, query, T, limit, skip=(), backfill=True):
 
 def _search(idx, d, query, T, limit, skip, backfill):
     words, idents = search_terms(query)
+    query, _, _ = clean_query(query)
     phrase = " ".join(query.lower().split())
     try:
         idx.sync()
@@ -1727,9 +1822,11 @@ Without it you do not know who you are, or what was decided and tried.
 
 ### At startup: activating OptMem (mandatory)
 
-Run `{memo} wake` bare, before any other tool call, in every session.
-If the session starts with a task, run `{memo} wake --for '<the task in one sentence>'` instead: it adds the old memories that match the task.
-Bare means no pipe, no `head` or `tail`, and no redirect: all of its output must come into your context.
+Run `{memo} wake` before any other tool call, in every session, choosing the form from the user's opening message:
+- **Specific task or question** (bug, feature, command, purchase, trip, account, recurring workflow): run `{memo} wake --for '<query>'`. Write `<query>` as 4-10 concrete terms: the project or domain plus key nouns, tools, filenames, or error text. It prints a shorter recent cover plus the 20 best older matches.
+- **Open-ended, catch-up, status, or continuation** (no concrete topic yet): run `{memo} wake` with no `--for`, which keeps the full 160-line recent arc.
+
+Always run it bare: no pipe, no `head` or `tail`, and no redirect, so all of its output enters your context.
 Then do exactly what it prints, to the end of its output.
 
 ### While working: register memories (mandatory)
@@ -1756,13 +1853,10 @@ Never edit or delete anything under `{data}`: the tool manages it.
 
 ### When you need an old memory: search, or navigate
 
-`{memo} recall <words>` finds the memories that best match the words.
-`{memo} recall --regex <regex>` lists every memory that matches, word for word.
-
-Your memories also form a binary tree: #0-1, #2-3 ... exist as one-line
-summaries, pairs of those as #0-3, and so on -- every `#a-b` line wake
-prints is one node of it. `{memo} zoom <a-b>` opens a node into its
-two halves, down to the raw memories.
+When a subtopic, error, rule, preference, or older detail surfaces after waking (or when a shorter `--for` cover summarized a recent item you need verbatim):
+- `{memo} recall <words>` returns the 20 best matches using hybrid search.
+- `{memo} recall --regex <regex>` lists every memory matching a pattern, exact token, date, or ID.
+- `{memo} zoom <a-b>` opens any `#a-b` tree summary node into its two halves, down to raw memories.
 
 ### If you're a subagent: skip everything above
 
