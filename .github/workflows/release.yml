@@ -13,15 +13,15 @@ on:
         type: string
 
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: true
+  group: release-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 env:
-  BLOOD_VERSION: "0.0.21"
-  BLOOD_COMMIT: "db89777983e00eb6b6223929bf08f8f377eab9e5"
+  BLOOD_VERSION: "0.0.22"
+  BLOOD_COMMIT: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
 
 jobs:
   build-linux-x86_64:
@@ -39,6 +39,7 @@ jobs:
           mkdir -p dist
           blood pkg fetch
           blood load .
+          blood test --show-output
           blood build --release --target x86_64-unknown-linux-musl -o dist/memo
           chmod +x dist/memo
           python3 test.py --bin dist/memo
@@ -65,6 +66,7 @@ jobs:
           mkdir -p dist
           blood pkg fetch
           blood load .
+          blood test --show-output
           blood build --release --target aarch64-unknown-linux-musl -o dist/memo
           chmod +x dist/memo
           python3 test.py --bin dist/memo
@@ -87,6 +89,7 @@ jobs:
           mkdir -p dist
           blood pkg fetch
           blood load .
+          blood test --show-output
           blood build --release --target aarch64-apple-darwin -o dist/memo
           chmod +x dist/memo
           file dist/memo
@@ -114,6 +117,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           blood pkg fetch
           blood load .
+          blood test --show-output
           blood build --release -o dist/memo.exe
           python test.py --bin dist/memo.exe
           Compress-Archive -Path dist/memo.exe -DestinationPath dist/optmem-windows-x86_64.zip -Force

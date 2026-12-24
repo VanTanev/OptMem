@@ -17,6 +17,11 @@ arch="$(uname -m)"
 
 case "$os:$arch" in
   Linux:x86_64|Linux:amd64)
+    if [ -r /proc/cpuinfo ] && ! grep -qw avx2 /proc/cpuinfo; then
+      echo "Prebuilt Linux x86_64 binaries require AVX2 (x86-64-v3)." >&2
+      echo "Build from source with BLOOD_CPU=x86-64: https://github.com/$REPO" >&2
+      exit 1
+    fi
     archive="optmem-linux-x86_64.tar.gz"
     ;;
   Linux:aarch64|Linux:arm64)
@@ -25,9 +30,14 @@ case "$os:$arch" in
   Darwin:arm64|Darwin:aarch64)
     archive="optmem-macos-arm64.tar.gz"
     ;;
+  Darwin:x86_64)
+    echo "Prebuilt macOS binaries support Apple Silicon (arm64) only." >&2
+    echo "Intel macOS (x86_64-apple-darwin) is not currently supported by the Blood toolchain." >&2
+    exit 1
+    ;;
   *)
     echo "Unsupported platform: $os/$arch." >&2
-    echo "Build from source with Blood 0.0.21: https://github.com/$REPO" >&2
+    echo "Build from source with Blood 0.0.22: https://github.com/$REPO" >&2
     exit 1
     ;;
 esac

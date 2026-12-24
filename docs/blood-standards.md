@@ -16,7 +16,7 @@ OptMem enforces `blood-lint.json` in CI and local checks:
 
 - Keep `allow` and `affine` empty.
   Record the reason and removal condition for any temporary exception.
-- Pin `package.blood` and `package.lock` to the control-plane Blood commit (`db89777983e00eb6b6223929bf08f8f377eab9e5`, reporting `blood 0.0.21`).
+- Pin `package.blood` and `package.lock` to the control-plane Blood commit (`0d07ddcf89721ce27cff19f8a346029fc0f28937`, reporting `blood 0.0.22`).
   Do not run `blood update` or override `BLOOD_TOOLCHAIN`.
 - Preview lint fixes with `blood lint --fix --dry-run` before applying them.
   Run `blood lint --dead --entry optmem.main` periodically to catch unused helpers.

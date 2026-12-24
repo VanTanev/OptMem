@@ -4,8 +4,8 @@ Lock {
       name: "regex"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "db89777983e00eb6b6223929bf08f8f377eab9e5"
-      hash: "blake3:1600775bc9c6924a394a8f544fa6cff30806f789688640cd02c9d9d86bae07dd"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:14f10015cc60b0571aab3d6ad581a14a88347a122ba13e1e3426c3dc47bdcd93"
       path: "pkg/regex"
     }
   ]

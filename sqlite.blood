@@ -466,14 +466,23 @@ pub fn SearchIndex.ensure_model_tag(idx: SearchIndex, model_tag: str) needs { Sq
     idx.db.exec("COMMIT")?
 }
 
-/// Validates existing vector IDs against `synced_len` (failing `SQLITE_CORRUPT`
-/// on negative or out-of-range IDs) and returns missing IDs newest first.
-pub fn SearchIndex.missing_vec_ids(idx: SearchIndex, synced_len: u64) -> Vec<u64> needs { SqliteNative } fails { SqliteError } {
+/// Validates existing vector IDs and blob lengths against `meta.n` inside one
+/// consistent SQLite read snapshot (failing `SQLITE_CORRUPT` on negative IDs,
+/// out-of-range IDs, or wrong-length blobs) and returns missing IDs newest first.
+pub fn SearchIndex.missing_vec_ids(idx: SearchIndex, dims: u64) -> Vec<u64> needs { SqliteNative } fails { SqliteError } {
     let out: Vec<u64> = []
+    idx.db.exec("BEGIN DEFERRED")?
+    defer { rollback_ignore(idx.db) }
+    let n_str = idx.meta("n")? ?? "0"
+    let indexed_len = std.num.parse_u64(n_str) catch {
+        std.Malformed { .. } => fail SqliteError { code: SQLITE_CORRUPT, message: "corrupt meta.n in search index: $n_str" },
+        std.Overflow { .. } => fail SqliteError { code: SQLITE_CORRUPT, message: "overflow meta.n in search index: $n_str" },
+    }
     let count: u64 = 0
     {
-        let st = idx.db.prepare("SELECT count(*), min(id), max(id) FROM vec")?
+        let st = idx.db.prepare("SELECT count(*), min(id), max(id), sum(CASE WHEN length(v) != ? THEN 1 ELSE 0 END) FROM vec")?
         defer { SqliteStmt.finalize(move st) }
+        st.bind_i64(1, dims.to_i64())?
         let rc = st.step()
         if rc != SQLITE_ROW {
             fail db_errmsg(idx.db.raw, rc)
@@ -489,15 +498,16 @@ pub fn SearchIndex.missing_vec_ids(idx: SearchIndex, synced_len: u64) -> Vec<u64
             }
             let min_id = st.col_i64(1)
             let max_id = st.col_i64(2)
-            if min_id < 0 || max_id < 0 || max_id.to_u64() >= synced_len || count > synced_len {
+            let bad_blobs = if st.col_is_null(3) { 0i64 } else { st.col_i64(3) }
+            if bad_blobs != 0 || min_id < 0 || max_id < 0 || max_id.to_u64() >= indexed_len || count > indexed_len {
                 fail SqliteError {
                     code: SQLITE_CORRUPT,
-                    message: "corrupt vector id range in search index: count=$count min=$min_id max=$max_id synced=$synced_len",
+                    message: "corrupt vector table in search index: count=$count min=$min_id max=$max_id bad_blobs=$bad_blobs indexed=$indexed_len",
                 }
             }
         }
     }
-    if synced_len == 0 || count == synced_len {
+    if indexed_len == 0 || count == indexed_len {
         return out
     }
     let present: Set<u64> = Set.new()
@@ -507,7 +517,7 @@ pub fn SearchIndex.missing_vec_ids(idx: SearchIndex, synced_len: u64) -> Vec<u64
         while true {
             let rc = st_ids.step()
             if rc == SQLITE_ROW {
-                present.insert(checked_rowid(st_ids.col_i64(0), synced_len)?)
+                present.insert(checked_rowid(st_ids.col_i64(0), indexed_len)?)
             } else if rc == SQLITE_DONE {
                 break
             } else {
@@ -515,7 +525,7 @@ pub fn SearchIndex.missing_vec_ids(idx: SearchIndex, synced_len: u64) -> Vec<u64
             }
         }
     }
-    let id = synced_len
+    let id = indexed_len
     while id > 0 {
         id -= 1
         if !present.contains(id) {
@@ -567,11 +577,15 @@ pub fn SearchIndex.load_vectors(idx: SearchIndex, total: u64, dims: u64) -> Vect
         if rc == SQLITE_ROW {
             let id = checked_rowid(st.col_i64(0), total)?
             let blob = st.col_blob(1)
-            if blob.len() == dims {
-                ids.push(id)
-                for b in blob {
-                    data.push(b.to_i8())
+            if blob.len() != dims {
+                fail SqliteError {
+                    code: SQLITE_CORRUPT,
+                    message: "corrupt vector blob length for id=$id: got ${blob.len()}, expected $dims",
                 }
+            }
+            ids.push(id)
+            for b in blob {
+                data.push(b.to_i8())
             }
         } else if rc == SQLITE_DONE {
             break

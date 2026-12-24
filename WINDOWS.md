@@ -26,7 +26,7 @@ memo.exe nap 0-1 'one summary line'
 
 ## Build and test on Windows
 
-Requires Blood 0.0.21, Clang 16+, `lld-link`, Visual Studio Build Tools, and the Windows SDK:
+Requires Blood 0.0.22, Clang 16+, `lld-link`, Visual Studio Build Tools, and the Windows SDK:
 
 ```powershell
 blood pkg fetch

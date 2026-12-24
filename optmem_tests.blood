@@ -179,7 +179,7 @@ test "bert ONNX parser rejects u64.MAX length varint and SIMD/quant/layernorm ma
     assert(zp == 100)
     assert(q_out.len() == 3 && q_out[0] == 0u8 && q_out[1] == 100u8 && q_out[2] == 255u8)
 
-    // LayerNorm mean ~ 0, variance ~ 1, and exact symmetric ramp endpoints
+    // LayerNorm with non-trivial affine weight=2.0 and bias=0.5: mean ~ 0.5, variance ~ 4.0
     let x: Vec<f32> = Vec.with_capacity(BERT_HIDDEN)
     for d in 0..BERT_HIDDEN {
         x.push((d.to_f32() - 191.5) * 0.01)
@@ -187,21 +187,25 @@ test "bert ONNX parser rejects u64.MAX length varint and SIMD/quant/layernorm ma
     let w: Vec<f32> = Vec.with_capacity(BERT_HIDDEN)
     let b: Vec<f32> = Vec.with_capacity(BERT_HIDDEN)
     for _ in 0..BERT_HIDDEN {
-        w.push(1.0)
-        b.push(0.0)
+        w.push(2.0)
+        b.push(0.5)
     }
     layer_norm_inplace(mut x, 1, LayerNormParams { weight: w, bias: b })
     let sum: f32 = 0.0
-    let sq_sum: f32 = 0.0
     for v in x {
         sum += v
-        sq_sum += v * v
+    }
+    let mean = sum / BERT_HIDDEN.to_f32()
+    let sq_sum: f32 = 0.0
+    for v in x {
+        let diff = v - mean
+        sq_sum += diff * diff
     }
     let variance = sq_sum / BERT_HIDDEN.to_f32()
-    assert(std.f32.abs(sum) < 1.0e-3)
-    assert(std.f32.abs(variance - 1.0) < 1.0e-3)
-    assert(x[0] < -1.72 && x[0] > -1.74)
-    assert(x[BERT_HIDDEN - 1] > 1.72 && x[BERT_HIDDEN - 1] < 1.74)
+    assert(std.f32.abs(mean - 0.5) < 1.0e-3)
+    assert(std.f32.abs(variance - 4.0) < 1.0e-2)
+    assert(x[0] < -2.95 && x[0] > -2.98)
+    assert(x[BERT_HIDDEN - 1] > 3.95 && x[BERT_HIDDEN - 1] < 3.98)
 
     // SIMD matmul_q8 vs exact scalar reference across 5 tokens (covers 4-token tile AND 1-token tail)
     let seq_len: u64 = 5
@@ -307,25 +311,45 @@ test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and corrup
             assert(kw.len() == 1 && kw[0].id == 0)
 
             // missing_vec_ids returns newest-first [2, 1, 0]
-            let miss = idx.missing_vec_ids(3)?
+            let miss = idx.missing_vec_ids(BERT_DIMS)?
             assert(miss.len() == 3 && miss[0] == 2 && miss[1] == 1 && miss[2] == 0)
 
-            // Inject out-of-range vector ID (>= synced_len) and confirm SQLITE_CORRUPT
-            idx.db.exec("INSERT INTO vec(id, v) VALUES (99, X'00')")?
-            let bad_hi = try { idx.missing_vec_ids(3)? }
-            assert(bad_hi.is_err())
+            // Regression M1: a concurrent process advancing meta.n and embedding id=3 must NOT be treated as corrupt
+            let valid_vec: Vec<i8> = Vec.with_capacity(BERT_DIMS)
+            for _ in 0..BERT_DIMS {
+                valid_vec.push(1i8)
+            }
+            idx.set_meta("n", "4")?
+            idx.insert_vectors([3u64], valid_vec.view_of(), BERT_DIMS)?
+            let miss_conc = idx.missing_vec_ids(BERT_DIMS)?
+            assert(miss_conc.len() == 3 && miss_conc[0] == 2 && miss_conc[1] == 1 && miss_conc[2] == 0)
+            idx.db.exec("DELETE FROM vec")?
+            idx.set_meta("n", "3")?
+
+            // Regression m1: wrong-length vector blob must fail SQLITE_CORRUPT in both missing_vec_ids and load_vectors
+            idx.db.exec("INSERT INTO vec(id, v) VALUES (0, X'00')")?
+            let bad_blob_miss = try { idx.missing_vec_ids(BERT_DIMS)? }
+            assert(match bad_blob_miss { .Err(SqliteError { code, .. }) => code == SQLITE_CORRUPT, _ => false })
+            let bad_blob_load = try { idx.load_vectors(3, BERT_DIMS)? }
+            assert(match bad_blob_load { .Err(SqliteError { code, .. }) => code == SQLITE_CORRUPT, _ => false })
+            idx.db.exec("DELETE FROM vec")?
+
+            // Inject out-of-range vector ID (>= meta.n) and confirm SQLITE_CORRUPT
+            idx.insert_vectors([99u64], valid_vec.view_of(), BERT_DIMS)?
+            let bad_hi = try { idx.missing_vec_ids(BERT_DIMS)? }
+            assert(match bad_hi { .Err(SqliteError { code, .. }) => code == SQLITE_CORRUPT, _ => false })
             idx.db.exec("DELETE FROM vec")?
 
             // Inject negative vector ID and confirm SQLITE_CORRUPT
             idx.db.exec("INSERT INTO vec(id, v) VALUES (-1, X'00')")?
-            let bad_neg_vec = try { idx.missing_vec_ids(3)? }
-            assert(bad_neg_vec.is_err())
+            let bad_neg_vec = try { idx.missing_vec_ids(BERT_DIMS)? }
+            assert(match bad_neg_vec { .Err(SqliteError { code, .. }) => code == SQLITE_CORRUPT, _ => false })
             idx.db.exec("DELETE FROM vec")?
 
             // Inject corrupt negative FTS rowid and confirm checked_rowid rejects it as SQLITE_CORRUPT
             idx.db.exec("INSERT INTO fts(rowid, text) VALUES (-1, 'poison pgbouncer row')")?
             let bad_fts = try { idx.keywords(["pgbouncer"], 3)? }
-            assert(bad_fts.is_err())
+            assert(match bad_fts { .Err(SqliteError { code, .. }) => code == SQLITE_CORRUPT, _ => false })
         }
 
         // search_memories deletes the poisoned index.sqlite and falls back cleanly to :memory:

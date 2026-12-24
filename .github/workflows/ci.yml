@@ -11,8 +11,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BLOOD_VERSION: "0.0.21"
-  BLOOD_COMMIT: "db89777983e00eb6b6223929bf08f8f377eab9e5"
+  BLOOD_VERSION: "0.0.22"
+  BLOOD_COMMIT: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
 
 jobs:
   linux:

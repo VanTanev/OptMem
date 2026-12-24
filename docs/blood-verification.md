@@ -10,7 +10,7 @@ Use this guide when changing storage, locking, credential detection, query parsi
    Records are sliced as raw bytes before UTF-8 decoding.
    Stores written by the legacy Python `memo` and the Blood `memo` binary are interchangeable byte for byte.
 2. **Crash-safe append and cross-process locking.**
-   Every write (`log_append`, `tree_put`, `tree_drop`) acquires an exclusive lock on `<memory>/.lock` via `std.sys.Fs.with_lock`, truncates any partial trailing record (`len % rec != 0`), writes complete records, and calls `sync`.
+   Every write (`log_append`, `tree_put`, `tree_drop`) acquires an exclusive lock on `<memory>/.lock` via `std.sys.Fs.with_lock`, measures target lengths through symlinks (`stat_follow_os` and `stat_fd` on the opened descriptor before truncating), truncates any partial trailing record (`len % rec != 0`), writes complete records, and calls `sync`.
    Concurrent `memo note` processes assign contiguous, unique IDs with zero lost or interleaved records.
 3. **Fail-closed credential refusal.**
    `check_memory_text` rejects empty inputs, multi-line inputs (including Unicode line separators matching Python `str.splitlines()`), inputs over `ENTRY_CHARS` bytes, and any text matching the 300 generated scanner rules or 6 extra rules.
@@ -18,7 +18,8 @@ Use this guide when changing storage, locking, credential detection, query parsi
    Any regex compile failure or backtracking budget exhaustion refuses the write rather than silently accepting a potential secret.
 4. **Disposable search cache and non-blocking wake.**
    `.search/index.sqlite` syncs incrementally from `LOG.txt` by record count and last-record SHA-1 digest, re-reading `log_len` inside `BEGIN IMMEDIATE`.
-   Corrupt cache files, including negative FTS/vector rowids or out-of-range vector IDs, fail with `SQLITE_CORRUPT`, trigger deletion of `.search/index.sqlite`, and fall back to `:memory:` for the current call so the next call rebuilds cleanly.
+   Vector table validation runs inside a single `BEGIN DEFERRED` snapshot against live `meta.n` so concurrent sessions advancing the index never trigger false corruption.
+   Corrupt cache files, including negative FTS/vector rowids, out-of-range vector IDs, or wrong-length vector blobs, fail with `SQLITE_CORRUPT`, trigger deletion of `.search/index.sqlite`, and fall back to `:memory:` for the current call so the next call rebuilds cleanly.
    Read-only or locked cache directories fall back to `:memory:`.
    Missing or malformed ONNX model files fall back cleanly to SQLite FTS5 keyword search, and search errors never prevent `memo wake` from waking a session.
 5. **WordPiece and BERT numerical parity.**

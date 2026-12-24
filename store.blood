@@ -193,6 +193,8 @@ priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
         return true
     }
     // POSIX: require at least one execute bit (0o111 = 73).
+    // On host POSIX, st.mode includes S_IFREG (0o100000), so it is non-zero even for chmod 0000;
+    // mode == 0 only occurs on virtual/in-memory filesystem layers.
     st.mode == 0u16 || (st.mode & 73u16) != 0u16
 }
 
@@ -285,7 +287,7 @@ pub fn io_app_error(e: std.sys.IoError, fallback_path: str) -> AppError needs { 
 pub fn ensure_store(me: str) -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let d = memory_dir()?
     let is_dir = try {
-        let st = std.sys.Fs.stat(d)?
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(d))?
         st.kind == std.sys.FileKind.Dir
     } catch {
         std.sys.IoError { .. } => false
@@ -580,7 +582,7 @@ pub fn format_config_row(over: Map<str, u64>, k: str, default_val: u64, what: st
 }
 
 pub fn record_count(path: str, rec: u64) -> u64 needs { std.sys.Env, std.sys.Fs } fails { AppError } {
-    let st = std.sys.Fs.stat(path) catch {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
         std.sys.IoError { kind, path: err_path } => {
             if kind == std.sys.IoKind.NotFound {
                 return 0
@@ -597,7 +599,7 @@ pub fn log_len(d: str) -> u64 needs { std.sys.Env, std.sys.Fs } fails { AppError
 
 /// Drops a partial trailing record left by a crash. Caller MUST hold `.lock`.
 pub fn repair_file(path: str, rec: u64) needs { std.sys.Env, std.sys.Fs } fails { AppError } {
-    let st = std.sys.Fs.stat(path) catch {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
         std.sys.IoError { kind, path: err_path } => {
             if kind == std.sys.IoKind.NotFound {
                 return
@@ -605,17 +607,23 @@ pub fn repair_file(path: str, rec: u64) needs { std.sys.Env, std.sys.Fs } fails 
             fail io_app_error(std.sys.IoError { kind: kind, path: err_path }, path)
         }
     }
-    let rem = st.len % rec
-    if rem != 0 {
-        let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite) catch {
-            std.sys.IoError { kind, path: err_path } => fail io_app_error(std.sys.IoError { kind: kind, path: err_path }, path)
+    if st.len % rec == 0 {
+        return
+    }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite) catch {
+        std.sys.IoError { kind, path: err_path } => fail io_app_error(std.sys.IoError { kind: kind, path: err_path }, path)
+    }
+    let res = try {
+        let fd_st = std.sys.Fs.stat_fd(fd)?
+        let rem = fd_st.len % rec
+        if rem != 0 {
+            std.sys.Fs.truncate(fd, fd_st.len - rem)?
+            std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
         }
-        let target = st.len - rem
-        let res = try { std.sys.Fs.truncate(fd, target)? }
-        std.sys.Fs.close_quiet(move fd)
-        if res is .Err(e) {
-            fail io_app_error(e, path)
-        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if res is .Err(e) {
+        fail io_app_error(e, path)
     }
 }
 

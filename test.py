@@ -1138,6 +1138,34 @@ if os.name != "nt":
     check(r_sym.returncode == 0 and expected_sym in r_sym.stdout,
           "PATH symlink did not keep symlink spelling (%s) in init:\n%s" % (expected_sym, r_sym.stdout))
     shutil.rmtree(sym_root)
+
+    # Regression B1: symlinked MEMORY_DIR and symlinked LOG.txt must preserve all records (never lstat-truncate)
+    sl_root = tempfile.mkdtemp(prefix="optmem-symlog-")
+    real_store = os.path.join(sl_root, "real_store")
+    os.makedirs(os.path.join(real_store, "TREE"))
+    real_log = os.path.join(sl_root, "actual_LOG.txt")
+    open(real_log, "wb").close()
+    os.symlink(real_log, os.path.join(real_store, "LOG.txt"))
+    link_store = os.path.join(sl_root, "link_store")
+    os.symlink(real_store, link_store)
+    r_sl_init = run("init", store=link_store)
+    check(r_sl_init.returncode == 0 and "Found " in r_sl_init.stdout and "Created " not in r_sl_init.stdout,
+          "symlinked MEMORY_DIR init should recognize existing dir:\n" + r_sl_init.stdout + r_sl_init.stderr)
+    check(run("note", "first symlinked memory entry", store=link_store).returncode == 0, "symlink note 0 failed")
+    check(run("note", "second symlinked memory entry", store=link_store).returncode == 0, "symlink note 1 failed")
+    # Append a partial crash tail to the target log and confirm next note repairs only the tail, preserving #0 and #1
+    with open(real_log, "ab") as f:
+        f.write(b"partial-tail")
+    check(run("note", "third symlinked memory entry", store=link_store).returncode == 0, "symlink note 2 failed")
+    r_sl_wake = run("wake", store=link_store)
+    check(
+        r_sl_wake.returncode == 0
+        and "#0 " in r_sl_wake.stdout and "first symlinked memory entry" in r_sl_wake.stdout
+        and "#1 " in r_sl_wake.stdout and "second symlinked memory entry" in r_sl_wake.stdout
+        and "#2 " in r_sl_wake.stdout and "third symlinked memory entry" in r_sl_wake.stdout,
+        "symlinked LOG.txt lost records on append/repair:\n" + r_sl_wake.stdout + r_sl_wake.stderr,
+    )
+    shutil.rmtree(sl_root)
 shutil.rmtree(dreg)
 
 shutil.rmtree(du)

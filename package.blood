@@ -3,7 +3,7 @@ Package {
     version: "0.1.0"
     entry: "optmem.main"
     deps: [
-        Dep { name: "regex", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "db89777983e00eb6b6223929bf08f8f377eab9e5", path: "pkg/regex" } }
+        Dep { name: "regex", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "0d07ddcf89721ce27cff19f8a346029fc0f28937", path: "pkg/regex" } }
     ]
     ffi: Ffi {
         symbols: ["om_sqlite_*"]
