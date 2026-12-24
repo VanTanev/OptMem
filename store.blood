@@ -172,8 +172,8 @@ pub fn expand_path(p: str) -> str needs { std.sys.Env } {
     p.clone()
 }
 
-pub fn pretty_path(p: str) -> str needs { std.sys.Env } {
-    let norm = std.path.normalize(p).replace("\\", "/")
+pub fn pretty_path(p: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let norm = abs_path(p).replace("\\", "/")
     let h = home_dir().replace("\\", "/")
     if !h.is_empty() && norm.starts_with("$h/") {
         let tail = norm[h.len()..norm.len()]
@@ -240,21 +240,21 @@ pub fn self_tool_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process 
     pretty_path(self_p)
 }
 
-pub fn memory_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+pub fn memory_dir() -> str needs { std.sys.Env } fails { AppError } {
     if std.sys.Env.var("MEMORY_DIR") is .Some(v) {
         if !v.is_empty() {
             let expanded = expand_path(v)
             if expanded == "~" || expanded.starts_with("~/") || expanded.starts_with("~\\") {
                 fail AppError { message: "HOME is not set; cannot expand MEMORY_DIR='$v'." }
             }
-            return abs_path(expanded)
+            return expanded
         }
     }
     let h = home_dir()
     if h.is_empty() {
         fail AppError { message: "HOME is not set; set HOME or MEMORY_DIR." }
     }
-    abs_path(std.path.join(std.path.join(h, ".optmem"), "memory"))
+    std.path.join(std.path.join(h, ".optmem"), "memory")
 }
 
 pub fn log_path(d: str) -> str {
@@ -277,7 +277,7 @@ pub fn lock_path(d: str) -> str {
     std.path.join(d, ".lock")
 }
 
-pub fn io_app_error(e: std.sys.IoError, fallback_path: str) -> AppError needs { std.sys.Env } {
+pub fn io_app_error(e: std.sys.IoError, fallback_path: str) -> AppError needs { std.sys.Env, std.sys.Fs } {
     let p = if e.path.is_empty() { fallback_path } else { e.path }
     let shown = pretty_path(p)
     let msg = e.kind.message()
