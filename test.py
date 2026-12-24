@@ -1158,7 +1158,7 @@ if os.name != "nt":
     r_sl_cfg = run("config", "WAKE_LINES=99", store=link_store)
     check(r_sl_cfg.returncode == 0 and os.path.islink(cfg_link) and "99" in open(real_cfg, encoding="utf-8").read(),
           "config replaced symlink instead of updating target:\n" + r_sl_cfg.stdout + r_sl_cfg.stderr)
-    # Dangling config symlink: wake works with defaults, and config/init creates the target while keeping the link
+    # Dangling config symlink: wake works with defaults, and config creates the target while keeping the link
     os.remove(real_cfg)
     r_dangling_wake = run("wake", store=link_store)
     check(r_dangling_wake.returncode == 0 and "You are awake." in r_dangling_wake.stdout,

@@ -553,35 +553,6 @@ priv fn config_line(over: Map<str, u64>, k: str, default_val: u64, what: str) ->
     "$prefix$k_col = $v_col # $what"
 }
 
-/// Resolves symlink chains (including dangling symlinks) so atomic writes update
-/// or create the link target instead of replacing the symlink with a regular file.
-priv fn resolve_write_target(p: str) -> str needs { std.sys.Fs } {
-    if (try std.sys.Fs.resolve(p)) is .Ok(resolved) {
-        return resolved
-    }
-    let cur = p.clone()
-    for _ in 0..16 {
-        let st = std.sys.Fs.stat(cur) catch {
-            std.sys.IoError { .. } => break
-        }
-        if st.kind != std.sys.FileKind.Symlink {
-            break
-        }
-        let link = std.sys.Fs.read_link(cur) catch {
-            std.sys.IoError { .. } => break
-        }
-        if std.path.is_abs(link) {
-            cur = std.path.normalize(link)
-        } else {
-            let par = std.path.parent(cur) catch {
-                NotFound { .. } => "."
-            }
-            cur = std.path.normalize(std.path.join(par, link))
-        }
-    }
-    cur
-}
-
 pub fn write_config(d: str, me: str, over: Map<str, u64>) needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let lines: Vec<str> = [
         "# OptMem sizes for this memory. A commented line means: follow the",
@@ -596,7 +567,11 @@ pub fn write_config(d: str, me: str, over: Map<str, u64>) needs { std.sys.Env, s
     ]
     let body = "${std.text.join(lines, "\n")}\n"
     let p = config_path(d)
-    let target = resolve_write_target(p)
+    // Resolve symlinks (including ordinary dangling links) so atomic writes update
+    // or create the target rather than replacing the link; fail on broken parents/loops.
+    let target = std.sys.Fs.resolve(p) catch {
+        std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
+    }
     std.sys.Fs.write(target, std.bytes.of_str(body)) catch {
         std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
     }
