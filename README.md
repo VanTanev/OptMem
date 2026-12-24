@@ -1,60 +1,71 @@
 # OptMem
 
-Permanent memory for AI agents. A 426-token prompt, a script, plug and play.
+Permanent memory for AI agents.
+One native binary, plug and play, with zero runtime dependencies.
 
-A fork of [VictorTaelin/OptMem](https://github.com/VictorTaelin/OptMem).
-It keeps the intent of the original author and adds some fixes:
+A fork of [VictorTaelin/OptMem](https://github.com/VictorTaelin/OptMem), rewritten in [Blood](https://github.com/anomalyco/blood).
+It keeps the original append-only fixed-width store format and adds:
 
-- `note` refuses a memory that looks like a credential.
-- `note` and `nap` read lines from a quoted heredoc, so the shell does not change them.
-- Memory text has no dates. OptMem records dates separately.
+- `note`, `nap`, and `import` refuse text that looks like a credential.
+- `note` and `nap` read lines from a quoted heredoc, so the shell does not alter them.
+- Memory text has no dates because OptMem records dates separately.
 - A nap distills by a ranked keep order.
-- Default `wake` is 160 lines (~12k–17k tokens), and Antigravity sessions hand long `wake` and `recall` output through a temp file for `read_file` so middle-truncation does not drop lines.
-- A memory that contains a line separator stays one line, and `wake` rebuilds a torn summary.
-- `wake --for '<task>'` and `recall <words>` rank memories by local search: SQLite FTS5 always, plus a small ONNX encoder when installed. See [Search](#search).
+- Default `wake` is 160 lines (~12k to 17k tokens), and Antigravity sessions hand long `wake` and `recall` output through a temp file for `read_file` so middle-truncation does not drop lines.
+- A memory that contains a Unicode line separator is refused, and `wake` rebuilds a torn summary.
+- `wake --for '<task>'` and `recall <words>` rank memories by local search, using embedded SQLite FTS5 always plus a pure-Blood quantized BERT encoder when the model weights are present. See [Search](#search).
 
 ![how OptMem works](anim/optmem.gif)
 
 ## Install
 
+On Linux (`x86_64`, `arm64`) or macOS (`universal2`):
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/VanTanev/OptMem/main/install.sh | sh
 ```
 
-It prints a `## Memory` block. Paste that at the top of your agent's
-`AGENTS.md` (or `CLAUDE.md`), and you are done. Run the same line again to
-update.
+Or with Homebrew (once published to `VanTanev/homebrew-tap`):
 
-The tool lands at `~/.optmem/memo`; put `~/.optmem` on `PATH` to type `memo`.
+```sh
+brew install --cask VanTanev/tap/optmem
+memo init
+```
+
+`memo init` prints a `## Memory` block.
+Paste that block at the top of your agent's `AGENTS.md` (or `CLAUDE.md`), and you are done.
+Run the install command again to update.
+
+The installer puts the binary at `~/.optmem/memo`.
+Put `~/.optmem` on `PATH` to type `memo`.
+For native Windows, see [WINDOWS.md](WINDOWS.md).
 
 ## Commands
 
 | | |
 |---|---|
-| `memo wake` | read the memory — the first command of every session |
+| `memo wake` | read the memory, the first command of every session |
 | `memo wake --for '<task>'` | a shorter wake, plus the old memories that match the task |
 | `memo note - <<'MEMO'` | record one memory: one line, up to 280 bytes, then `MEMO` |
 | `memo nap` | answer the merges that came due |
 | `memo recall <words>` | the 20 memories that best match the words |
 | `memo recall --regex <regex>` | every memory that matches the regex, case ignored |
 | `memo zoom <lo>-<hi>` | open a tree node into its two halves |
-| `memo forget <lo>-<hi>` | drop a bad summary; the next nap rebuilds it |
+| `memo forget <lo>-<hi>` | drop a bad summary so the next nap rebuilds it |
 
-Merges arrive one at a time, in the output of `note`. Nothing ever runs in the
-background.
+Merges arrive one at a time in the output of `note`.
+Nothing runs in the background.
 
 ## Files
 
 ```
 ~/.optmem/
-  memo          the tool: one file of Python 3, no dependencies
+  memo          the native binary (embedded SQLite FTS5 + pure-Blood BERT, no runtime deps)
   memory/
     LOG.txt     every memory, one per line, append-only, never edited
     TREE/       the summaries: a cache, rebuildable from the log alone
     .search/    the search index: a cache, rebuilt from the log when it differs
     config      the sizes, written by `memo config`
-  models/       optional: the ONNX encoder for semantic search
-  venv/         optional: numpy, onnxruntime and tokenizers for them
+  models/       optional: mdbr-leaf-ir weights and tokenizer for hybrid search
 ```
 
 ```sh
@@ -63,8 +74,9 @@ memo config WAKE_LINES=300   # how many lines wake prints (160 by default)
 memo config WAKE_LINES=      # back to the default
 ```
 
-`WAKE_LINES` is the only size worth touching, and it is a reading budget, not a storage budget: change it whenever, in either direction, and nothing is recomputed.
-The default is `160` (~38 KB, ~12k–17k tokens): in a 4-model blinded evaluation on a 4,956-memory store, `160` reached the top open-task scores (tying `240` on planning), hit 100% on superseded rules, more than doubled 2–5 day term survival, and typically fits Antigravity's single-read `read_file` window (while factual QA keeps rising at `240` and `400`).
+`WAKE_LINES` is the only size worth touching, and it is a reading budget, not a storage budget.
+Change it in either direction and nothing is recomputed.
+The default is `160` (~38 KB, ~12k to 17k tokens): in a 4-model blinded evaluation on a 4,956-memory store, `160` reached the top open-task scores (tying `240` on planning), hit 100% on superseded rules, more than doubled 2 to 5 day term survival, and typically fits Antigravity's single-read `read_file` window (while factual QA keeps rising at `240` and `400`).
 
 ![why OptMem defaults to 160 wake lines](docs/wake-160-eval.svg)
 
@@ -84,18 +96,19 @@ Pass `--regex` or `--search` to choose the mode yourself.
 
 Both commands rank memories in one of two ways:
 
-- **Keyword search** needs only Python.
-  It ranks memories with SQLite FTS5 (BM25, Porter stemming) and adds a bonus for each identifier of the query that a memory holds verbatim, such as `sync.py`, `#322` or `GALLERY_LAYOUT`.
-  On a 1,920-memory store, a query takes about 2 ms.
-- **Hybrid search** adds a dense scan when the encoder model and its packages are installed.
+- **Keyword search** works out of the box with zero extra files.
+  It ranks memories with statically linked SQLite 3.49.1 FTS5 (BM25, Porter stemming) and adds a bonus for each identifier of the query that a memory holds verbatim, such as `sync.py`, `#322`, or `GALLERY_LAYOUT`.
+  On a 1,920-memory store, a cold `wake --for` takes under 10 ms.
+- **Hybrid search** adds a dense scan when the encoder weights are present.
   The encoder is [`MongoDB/mdbr-leaf-ir`](https://huggingface.co/MongoDB/mdbr-leaf-ir) at revision `4262131b`.
-  Each memory has a 384-dimension int8 vector, and the scan reads all of them, without an ANN index.
-  A cold `recall` or `wake --for` takes about 0.2 s on an idle i7-14700K VM, and most of that is loading numpy, onnxruntime, and the encoder.
+  OptMem parses the ONNX weights and runs the 6-layer 384-dimension quantized BERT forward pass and WordPiece tokenizer directly in Blood with SIMD instructions, with no Python, ONNX Runtime, or external shared libraries.
+  Each memory has a 384-dimension int8 vector, and the scan reads all of them without an ANN index.
+  A cold hybrid `recall` or `wake --for` runs in about 0.1 s on an i7-14700K VM.
 
-If the model, the packages, or an inference run fails, search falls back to keywords.
+If the model files are absent or unreadable, search falls back to keywords.
 Search never stops a `wake --for`.
 
-To enable hybrid search, put the encoder files at these paths, or set `$OPTMEM_MODELS` to a folder with the same layout:
+To enable hybrid search, place the encoder files under `~/.optmem/models`, set `$OPTMEM_MODELS` to a folder with the same layout, or put them in a `models/` directory beside the `memo` binary:
 
 ```
 ~/.optmem/models/mdbr-leaf-ir/tokenizer.json
@@ -103,38 +116,39 @@ To enable hybrid search, put the encoder files at these paths, or set `$OPTMEM_M
 ~/.optmem/models/mdbr-leaf-ir/onnx/model_quantized.onnx_data
 ```
 
-Then install the packages for the Python that runs `memo`, or into a venv at `~/.optmem/venv` (or `$OPTMEM_VENV`):
-
-```sh
-python3 -m venv ~/.optmem/venv
-~/.optmem/venv/bin/pip install numpy onnxruntime tokenizers
-```
-
-The venv must use the same Python version as `memo`.
-
 `.search/index.sqlite` holds the index.
-A search adds each new memory to the index, and checks the digest of the last indexed record to catch a log that was replaced.
-The first hybrid search on a large store embeds the backlog in slices of up to 2 seconds, oldest first, at about 7 ms a memory.
-A 1,920-memory store took 7 searches to finish.
-Delete `.search/` at any time. The next search rebuilds it.
+A search adds each new memory to the index and checks the SHA-1 digest of the last indexed record to catch a log that was replaced.
+The first hybrid searches on a large store embed the backlog in slices of up to 2 seconds, oldest first.
+Delete `.search/` at any time because the next search rebuilds it.
 
 ## Storage
 
-Records are fixed width, so position *is* identity and every lookup is one
-seek. At a million memories (608 MB), `wake` takes 0.03s.
+Records are fixed width (`LOG_REC = 320`, `TREE_REC = 288`, UTF-8), so position is identity and every lookup is one seek.
+Stores created by the earlier Python `memo` and the Blood binary are byte-for-byte compatible.
 
-Set `$MEMORY_DIR` to keep `memory/` elsewhere — a synced folder, a git repo.
+Set `$MEMORY_DIR` to keep `memory/` elsewhere, such as a synced folder or git repository.
 
-`note`, `nap` and `import` refuse text shaped like a credential, because the
-log is never edited and every wake would repeat it. The rules come from
-[betterleaks](https://github.com/betterleaks/betterleaks) and Microsoft's
-[security-utilities](https://github.com/microsoft/security-utilities), both
-MIT, pinned in `tools/gen_credentials.py`; run it to regenerate them in
-`memo`, or with `--check` to see that they are current.
+`note`, `nap`, and `import` refuse text shaped like a credential, because the log is never edited and every wake would repeat it.
+The rules come from [betterleaks](https://github.com/betterleaks/betterleaks) and Microsoft's [security-utilities](https://github.com/microsoft/security-utilities), both MIT, pinned in `tools/gen_credentials.py`.
+Run `python3 tools/gen_credentials.py` to regenerate `credentials_generated.blood`, or pass `--check` to verify that it is current.
+
+## Build from source
+
+Requires Blood 0.0.21 (`db89777983e00eb6b6223929bf08f8f377eab9e5`) and Clang 16+:
+
+```sh
+blood pkg fetch
+blood load .
+blood check --all-errors
+blood lint
+blood test
+blood build --release -o target/memo
+python3 test.py --bin target/memo
+```
 
 ## The prompt
 
-This is what the installer prints, and the whole of the integration.
+This is what `memo init` prints, and the whole of the integration.
 
 ````markdown
 ## Memory

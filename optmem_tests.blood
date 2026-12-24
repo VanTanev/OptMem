@@ -1,0 +1,209 @@
+namespace optmem;
+
+priv fn popcount_test(n: u64) -> u64 {
+    let x = n
+    let c: u64 = 0
+    while x > 0 {
+        c += x & 1
+        x = x >> 1
+    }
+    c
+}
+
+priv fn cover_is_valid_tiling(blocks: [Block], total: u64, budget: u64) -> bool {
+    if total == 0 {
+        return blocks.len() == 0
+    }
+    let max_blocks = std.num.max(budget, popcount_test(total))
+    if blocks.len() > max_blocks || blocks.len() == 0 {
+        return false
+    }
+    let pos: u64 = 0
+    for b in blocks {
+        if b.lo != pos || b.hi <= b.lo {
+            return false
+        }
+        let sz = b.hi - b.lo
+        if (sz & (sz - 1)) != 0 || (b.lo % sz) != 0 {
+            return false
+        }
+        pos = b.hi
+    }
+    pos == total
+}
+
+test "cover tiles contiguously with aligned power-of-two blocks" {
+    let totals: [u64; 10] = [0, 1, 2, 7, 16, 17, 90, 160, 500, 4958]
+    let budgets: [u64; 4] = [1, 16, 70, 160]
+    for total in totals {
+        for budget in budgets {
+            let blks = cover(total, budget)
+            assert(cover_is_valid_tiling(blks.view_of(), total, budget))
+            if total <= budget {
+                assert(blks.len() == total)
+            }
+        }
+    }
+}
+
+test "cover invariant mutation check catches unaligned block" {
+    let broken = [Block { lo: 0, hi: 3 }, Block { lo: 3, hi: 4 }]
+    assert(!cover_is_valid_tiling(broken, 4, 4))
+    let gap = [Block { lo: 0, hi: 2 }, Block { lo: 4, hi: 6 }]
+    assert(!cover_is_valid_tiling(gap, 6, 4))
+}
+
+test "all generated credential patterns compile cleanly in pkg/regex" {
+    let pats = all_generated_patterns()
+    assert(pats.len() >= 300)
+    let opts = regex.CompileOptions {
+        unicode: false,
+        budget: regex.BudgetMode.Runtime,
+    }
+    for pat in pats {
+        let _ = regex.Matcher.compile(pat, opts)?
+    }
+}
+
+test "credential scanner detects secrets and ignores placeholders" {
+    // GitHub PAT (high entropy)
+    let ghp = "token ghp_9aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789"
+    assert(has_credential(ghp)?)
+    // Low-entropy placeholder must pass
+    let fake_ghp = "token ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert(!has_credential(fake_ghp)?)
+    // PCRE URL password with backref and negative lookahead
+    assert(has_credential("db at postgres://admin:s3cr3tP4ss!@db.internal:5432/app")?)
+    assert(!has_credential("db at postgres://postgres:postgres@localhost:5432/app")?)
+    assert(!has_credential("db at postgres://user:REDACTED@localhost:5432/app")?)
+    // PCRE sk- key requiring digit + entropy
+    assert(has_credential("key sk-a1B2c3D4e5F6g7H8i9J0k1L2m3")?)
+    assert(!has_credential("scikit sk-learn-documentation-example-text")?)
+    // Private key header
+    assert(has_credential("-----BEGIN OPENSSH PRIVATE KEY-----")?)
+    // Normal prose
+    assert(!has_credential("OptMem stores fixed-width 320-byte UTF-8 records in LOG.txt")?)
+}
+
+test "check_memory_text enforces UTF-8 bytes and Unicode line breaks" {
+    let cfg = Config {}
+    let ok = check_memory_text("  valid memory line  ", cfg)?
+    assert(ok == "valid memory line")
+
+    let empty_err = try { check_memory_text("   ", cfg)? }
+    assert(empty_err.is_err())
+
+    // Unicode U+2028 line separator must be rejected as multi-line (matching Python splitlines)
+    let u2028 = std.bytes.Bytes.new()
+    u2028.push_str("line one")
+    u2028.push_byte(0xE2u8)
+    u2028.push_byte(0x80u8)
+    u2028.push_byte(0xA8u8)
+    u2028.push_str("line two")
+    let sep_str = u2028.to_str()?
+    let multi_err = try { check_memory_text(sep_str, cfg)? }
+    assert(multi_err.is_err())
+
+    // Exact byte limit: 280 bytes allowed, 281 refused
+    let b280 = std.bytes.Bytes.with_capacity(280)
+    for _ in 0..280 {
+        b280.push_byte(97u8)
+    }
+    let s280 = b280.to_str()?
+    assert(check_memory_text(s280, cfg)? == s280)
+    let s281 = "${s280}a"
+    let long_err = try { check_memory_text(s281, cfg)? }
+    assert(long_err.is_err())
+}
+
+test "query parser extracts URL host/path identifiers and drops routing noise" {
+    let terms = search_terms("check https://www.github.com/VanTanev/OptMem/pull/14 please")
+    assert(terms.idents.contains("github.com"))
+    assert(terms.idents.contains("vantanev/optmem"))
+    assert(!terms.words.contains("https"))
+    assert(!terms.words.contains("www"))
+    assert(!terms.words.contains("pull"))
+    assert(!looks_like_regex("https://github.com/VanTanev/OptMem/pull/14"))
+    assert(looks_like_regex("2026-12-24"))
+    assert(looks_like_regex("foo|bar"))
+    assert(!looks_like_regex("hybrid search latency"))
+}
+
+test "shlex_quote and parse_block_id handle edge cases" {
+    assert(shlex_quote("simple") == "simple")
+    assert(shlex_quote("") == "''")
+    assert(shlex_quote("two words") == "'two words'")
+    assert(shlex_quote("a'b") == "'a'\"'\"'b'")
+
+    let blk = parse_block_id("16-31")?
+    assert(blk.lo == 16 && blk.hi == 32)
+    let bad = try { parse_block_id("4-6")? }
+    assert(bad.is_err())
+    let bad2 = try { parse_block_id("5-6")? }
+    assert(bad2.is_err())
+}
+
+test "store append, partial-record repair, and SQLite FTS5 sync and rebuild" {
+    provide { std.sys.Host, SqliteNative } {
+        let tmp = std.r#test.TempDir.with_prefix("optmem-test-")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
+        let d = tmp.path()
+        std.sys.Fs.make_dir_all(tree_dir(d))?
+
+        let entries: Vec<PendingEntry> = [
+            PendingEntry { date: "2026-12-24", text: "PgBouncer runs in transaction pooling mode on port 6432" },
+            PendingEntry { date: "2026-12-24", text: "gallery-dl -s rewrites cookies; use -j to avoid writeback" },
+        ]
+        let base = log_append(d, entries.view_of())?
+        assert(base == 0)
+        assert(log_len(d)? == 2)
+
+        // Append corrupt partial trailing bytes and verify repair drops them before next append
+        {
+            let fd = std.sys.Fs.open(log_path(d), std.sys.OpenHow.Append)?
+            defer { std.sys.Fs.close_quiet(move fd) }
+            std.sys.Fs.write_all(fd, std.bytes.of_str("partial-crash-tail").view_of())?
+        }
+
+        let more: Vec<PendingEntry> = [
+            PendingEntry { date: "2026-12-24", text: "OptMem rewrite targets static musl Linux and macOS universal2" },
+        ]
+        let id2 = log_append(d, more.view_of())?
+        assert(id2 == 2)
+        assert(log_len(d)? == 3)
+
+        // Persistent SQLite FTS5 sync & keyword query
+        {
+            let idx = SearchIndex.open(d, false)?
+            defer { SearchIndex.close(move idx) }
+            assert(idx.persistent)
+            let synced = idx.sync()?
+            assert(synced == 3)
+            let kw = idx.keywords(["pgbouncer"], 3)?
+            assert(kw.len() == 1 && kw[0].id == 0)
+        }
+
+        // Corrupt cache file triggers automatic rebuild
+        let db_path = std.path.join(std.path.join(d, SEARCH_DIR), "index.sqlite")
+        std.sys.Fs.write(db_path, std.bytes.of_str("not a sqlite database at all"))?
+        {
+            let idx2 = SearchIndex.open(d, false)?
+            defer { SearchIndex.close(move idx2) }
+            assert(idx2.persistent)
+            let synced2 = idx2.sync()?
+            assert(synced2 == 3)
+            let lit = idx2.literal("gallery-dl", 3)?
+            assert(lit.len() == 1 && lit[0] == 1)
+        }
+
+        // In-memory fallback works identically
+        {
+            let mem = SearchIndex.open(d, true)?
+            defer { SearchIndex.close(move mem) }
+            assert(!mem.persistent)
+            assert(mem.sync()? == 3)
+            let kw_mem = mem.keywords(["musl"], 3)?
+            assert(kw_mem.len() == 1 && kw_mem[0].id == 2)
+        }
+    }
+}

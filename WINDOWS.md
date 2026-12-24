@@ -1,53 +1,38 @@
 # Windows support
 
-OptMem now runs on native Windows (no WSL required).
+OptMem ships as a single native `memo.exe` binary for Windows `x86_64`, with no Python or ONNX Runtime installation required.
 
-## What changed
-- `import fcntl` is guarded — falls back to `None` on platforms without it.
-- `locked()` uses `msvcrt` advisory locking with spin/backoff when `fcntl`
-  is unavailable, so parallel sessions (the documented multi-process case)
-  queue instead of raising `Resource deadlock avoided`.
-- The `.lock` file is opened in append mode (`"a"`) rather than `"w"`, which
-  would truncate and break locks held by other processes on Windows.
+## Install and usage
 
-## Test (Windows native, no WSL)
+Download `optmem-windows-x86_64.zip` from GitHub Releases, verify its SHA-256 against `SHA256SUMS.txt`, extract `memo.exe` to `%USERPROFILE%\.optmem\memo.exe`, and run:
+
 ```bat
-python memo init
-set MEMORY_DIR=C:\path\to\mem
-python memo note "first memory"
-python memo note "second memory"
-python memo wake
+%USERPROFILE%\.optmem\memo.exe init
 ```
+
+Cross-process locking uses Blood's `std.sys.Fs.with_lock` (`LockFileEx` on Windows).
+The SQLite FTS5 cache and pure-Blood BERT encoder are compiled into `memo.exe`.
+
 ## Orders on stdin
 
-`memo` prints the commands it gives an agent as a quoted POSIX heredoc
-(`memo note - <<'MEMO'`), so nothing in a memory line can run in the shell.
-Git Bash, which Claude Code uses on Windows, runs them as printed.
-PowerShell cannot parse a heredoc, so there the order fails before anything
-runs. In PowerShell, pass the line as one argument instead of `-`, in single
-quotes so nothing in it expands:
+`memo` prints the commands it gives an agent as a quoted POSIX heredoc (`memo note - <<'MEMO'`), so nothing in a memory line can run in the shell.
+Git Bash runs those commands as printed.
+PowerShell cannot parse a heredoc, so pass the line as one single-quoted argument instead of `-`:
 
 ```powershell
-python memo note 'one memory line'
-python memo nap 0-1 'one summary line'
+memo.exe note 'one memory line'
+memo.exe nap 0-1 'one summary line'
 ```
 
-Concurrency: 8 parallel `memo note` processes writing 1600 memories
-resulted in 1600/1600 records persisted (lock verified).
+## Build and test on Windows
 
-## python3 in Git Bash
+Requires Blood 0.0.21, Clang 16+, `lld-link`, Visual Studio Build Tools, and the Windows SDK:
 
-`memo` starts with `#!/usr/bin/env python3`. On Windows the first `python3`
-on PATH is often the Microsoft Store stub, which prints "Python was not
-found" and exits. Put a real one ahead of it, for example `~/bin/python3`:
-
-```sh
-#!/bin/sh
-exec /c/Python310/python "$@"
+```powershell
+blood pkg fetch
+blood load .
+blood build --release -o target\memo.exe
+python test.py --bin target\memo.exe
 ```
 
-## Tests
-
-`python test.py` runs on native Windows too. The printed orders run through
-Git Bash's `sh`, and the one check that needs an unreadable file is skipped:
-Windows `chmod` only sets read-only.
+In `test.py`, POSIX permission checks (`chmod 0` / read-only directories) are skipped on Windows because `chmod` only sets the read-only attribute.

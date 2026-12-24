@@ -1,0 +1,27 @@
+Package {
+    name: "optmem"
+    version: "0.1.0"
+    entry: "optmem.main"
+    deps: [
+        Dep { name: "regex", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "db89777983e00eb6b6223929bf08f8f377eab9e5", path: "pkg/regex" } }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "db89777983e00eb6b6223929bf08f8f377eab9e5", path: "pkg/verify" } }
+    ]
+    ffi: Ffi {
+        symbols: ["om_sqlite_*"]
+        common: Link {
+            c_sources: ["c/om_sqlite.c", "third-party/sqlite/sqlite3.c"]
+            include_dirs: ["third-party/sqlite"]
+            c_flags: [
+                "-DSQLITE_ENABLE_FTS5"
+                "-DSQLITE_OMIT_LOAD_EXTENSION"
+                "-DSQLITE_THREADSAFE=1"
+                "-O2"
+            ]
+        }
+        linux: Link {
+            libs: ["m"]
+        }
+    }
+}

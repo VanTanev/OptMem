@@ -1,0 +1,143 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.21"
+
+jobs:
+  build-linux-x86_64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld musl-dev musl-tools
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version "${BLOOD_VERSION}"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Build static musl binary
+        run: |
+          mkdir -p dist
+          blood pkg fetch
+          blood load .
+          blood build --release --target x86_64-unknown-linux-musl -o dist/memo
+          chmod +x dist/memo
+          python3 test.py --bin dist/memo
+          tar -C dist -czf "dist/optmem-linux-x86_64.tar.gz" memo
+      - uses: actions/upload-artifact@v4
+        with:
+          name: optmem-linux-x86_64
+          path: dist/optmem-linux-x86_64.tar.gz
+
+  build-linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld musl-dev musl-tools
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version "${BLOOD_VERSION}"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Build static musl binary
+        env:
+          BLOOD_CPU: generic
+        run: |
+          mkdir -p dist
+          blood pkg fetch
+          blood load .
+          blood build --release --target aarch64-unknown-linux-musl -o dist/memo
+          chmod +x dist/memo
+          python3 test.py --bin dist/memo
+          tar -C dist -czf "dist/optmem-linux-arm64.tar.gz" memo
+      - uses: actions/upload-artifact@v4
+        with:
+          name: optmem-linux-arm64
+          path: dist/optmem-linux-arm64.tar.gz
+
+  build-macos-universal:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version "${BLOOD_VERSION}"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Build arm64 + x86_64 universal2 binary
+        run: |
+          mkdir -p dist
+          blood pkg fetch
+          blood load .
+          blood build --release --target aarch64-apple-darwin -o dist/memo-arm64
+          blood build --release --target x86_64-apple-darwin -o dist/memo-x86_64
+          lipo -create -output dist/memo dist/memo-arm64 dist/memo-x86_64
+          chmod +x dist/memo
+          file dist/memo
+          python3 test.py --bin dist/memo
+          tar -C dist -czf "dist/optmem-macos-universal.tar.gz" memo
+      - uses: actions/upload-artifact@v4
+        with:
+          name: optmem-macos-universal
+          path: dist/optmem-macos-universal.tar.gz
+
+  build-windows-x86_64:
+    runs-on: windows-latest
+    shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          Invoke-WebRequest -Uri https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -OutFile install-blood.ps1
+          pwsh -File install-blood.ps1 -Version $env:BLOOD_VERSION
+          "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+      - name: Build Windows x86_64 binary
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          blood pkg fetch
+          blood load .
+          blood build --release -o dist/memo.exe
+          python test.py --bin dist/memo.exe
+          Compress-Archive -Path dist/memo.exe -DestinationPath dist/optmem-windows-x86_64.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: optmem-windows-x86_64
+          path: dist/optmem-windows-x86_64.zip
+
+  publish:
+    needs:
+      - build-linux-x86_64
+      - build-linux-arm64
+      - build-macos-universal
+      - build-windows-x86_64
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum optmem-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release create "$TAG" release-assets/* \
+            --title "OptMem $TAG" \
+            --generate-notes

@@ -1,21 +1,76 @@
 #!/bin/sh
-# OptMem installer. Run it again to update: it only replaces the tool, and
+# OptMem installer. Run it again to update: it only replaces the binary, and
 # `memo init` never touches memories that already exist.
 #
 #   curl -fsSL https://raw.githubusercontent.com/VanTanev/OptMem/main/install.sh | sh
+#
+# Set OPTMEM_VERSION=vX.Y.Z to install a specific release instead of latest.
 
-set -e
+set -eu
+
 DIR="$HOME/.optmem"
+REPO="VanTanev/OptMem"
 
-command -v python3 >/dev/null || {
-  echo "OptMem is one Python file, and this machine has no python3." >&2
-  echo "Install python3, then run this line again." >&2
-  exit 1
+os="$(uname -s)"
+arch="$(uname -m)"
+
+case "$os:$arch" in
+  Linux:x86_64|Linux:amd64)
+    archive="optmem-linux-x86_64.tar.gz"
+    ;;
+  Linux:aarch64|Linux:arm64)
+    archive="optmem-linux-arm64.tar.gz"
+    ;;
+  Darwin:arm64|Darwin:aarch64|Darwin:x86_64)
+    archive="optmem-macos-universal.tar.gz"
+    ;;
+  *)
+    echo "Unsupported platform: $os/$arch." >&2
+    echo "Build from source with Blood 0.0.21: https://github.com/$REPO" >&2
+    exit 1
+    ;;
+esac
+
+if [ -n "${OPTMEM_VERSION:-}" ]; then
+  base="https://github.com/$REPO/releases/download/$OPTMEM_VERSION"
+else
+  base="https://github.com/$REPO/releases/latest/download"
+fi
+
+tmp="$(mktemp -d)"
+cleanup() {
+  rm -rf "$tmp"
 }
+trap cleanup EXIT
+
+curl -fsSL "$base/$archive" -o "$tmp/$archive"
+curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+
+(
+  cd "$tmp"
+  grep "  $archive\$" SHA256SUMS.txt > archive.sha256 || {
+    echo "SHA256SUMS.txt does not list $archive." >&2
+    exit 1
+  }
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -c archive.sha256 >/dev/null
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 -c archive.sha256 >/dev/null
+  else
+    echo "Neither sha256sum nor shasum is installed; cannot verify download." >&2
+    exit 1
+  fi
+)
+
+tar -xzf "$tmp/$archive" -C "$tmp"
+if [ ! -f "$tmp/memo" ]; then
+  echo "Archive $archive did not contain memo." >&2
+  exit 1
+fi
 
 mkdir -p "$DIR"
-curl -fsSL https://raw.githubusercontent.com/VanTanev/OptMem/main/memo -o "$DIR/memo.new"
+cp "$tmp/memo" "$DIR/memo.new"
+chmod +x "$DIR/memo.new"
 mv "$DIR/memo.new" "$DIR/memo"
-chmod +x "$DIR/memo"
 
 exec "$DIR/memo" init

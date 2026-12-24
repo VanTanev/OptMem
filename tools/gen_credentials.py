@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Write memo's credential rules from two pinned, MIT-licensed rule sets.
+r"""Write OptMem's Blood credential rules from two pinned, MIT-licensed rule sets.
 
-  tools/gen_credentials.py            fetch the sources, rewrite memo's block
-  tools/gen_credentials.py --check    exit 1 if memo's block is out of date
+  tools/gen_credentials.py            fetch the sources, write credentials_generated.blood
+  tools/gen_credentials.py --check    exit 1 if credentials_generated.blood is out of date
   tools/gen_credentials.py --sources DIR   read the files from DIR, offline
 
 To update: change a pin below, run the script, and read the diff. A changed
@@ -11,7 +11,8 @@ file under an unchanged pin is refused, so the hashes change with the pins
 
 Kept: betterleaks rules marked "high" confidence that do not hang on an
 assignment (`foo_key = ...` -- those are the noisy ones), and every pattern of
-Microsoft's high-confidence set. Go's RE2 syntax is rewritten for Python's re.
+Microsoft's high-confidence set. Go's RE2 syntax is rewritten for Blood's
+pkg/regex (ASCII mode, `\z` end-of-text anchor).
 A betterleaks rule whose filter reads anything but the secret's entropy and
 regexes is dropped -- except `tokenRatio`, a word-likeness test we cannot
 run: its term is left out, so the rule refuses a little more, never less.
@@ -30,7 +31,7 @@ import tomllib
 import urllib.request
 
 HERE = os.path.dirname(os.path.realpath(__file__))
-MEMO = os.path.join(HERE, os.pardir, "memo")
+OUT_BLOOD = os.path.join(HERE, os.pardir, "credentials_generated.blood")
 
 BETTERLEAKS = dict(
     name="betterleaks", tag="v1.9.0", file="betterleaks.toml",
@@ -50,8 +51,6 @@ MICROSOFT = dict(
     home="https://github.com/microsoft/security-utilities",
     copyright="Copyright (c) Microsoft Corporation.")
 
-BEGIN, END = "# BEGIN GENERATED", "# END GENERATED"
-
 
 def fetch(src, sources):
     if sources:
@@ -69,7 +68,7 @@ def fetch(src, sources):
     return data
 
 
-# ------------------------------------------------------- RE2 -> Python re
+# ------------------------------------------------------- RE2 -> Blood regex
 
 POSIX = {"alnum": "a-zA-Z0-9", "alpha": "a-zA-Z", "digit": "0-9",
          "lower": "a-z", "upper": "A-Z", "xdigit": "0-9a-fA-F",
@@ -77,8 +76,8 @@ POSIX = {"alnum": "a-zA-Z0-9", "alpha": "a-zA-Z", "digit": "0-9",
 
 
 def scope_flags(p):
-    """RE2 takes `(?i)` anywhere, to the end of the group; Python only at the
-    very start. Rewrite `a(?i)b)` as `a(?i:b))`."""
+    """RE2 takes `(?i)` anywhere, to the end of the group. Rewrite `a(?i)b)` as
+    `a(?i:b))` so flag scoping is explicit."""
     out, close, i = [], [0], 0
     while i < len(p):
         c = p[i]
@@ -153,12 +152,46 @@ def ranges(p):
     return "".join(out)
 
 
-def python_re(p):
+def escape_literal_braces(p):
+    """Escape literal `{` outside `[...]` when it is not a repetition quantifier
+    `{m}`, `{m,}`, or `{m,n}`. Blood's pkg/regex rejects unescaped literal `{`."""
+    out, i = [], 0
+    while i < len(p):
+        c = p[i]
+        if c == "\\":
+            out.append(p[i:i + 2])
+            i += 2
+            continue
+        if c == "[":
+            j = i + 1 + (p[i + 1:i + 2] == "^")
+            j += p[j:j + 1] == "]"
+            while j < len(p) and p[j] != "]":
+                j += 2 if p[j] == "\\" else 1
+            out.append(p[i:j + 1])
+            i = j + 1
+            continue
+        if c == "{":
+            m = re.match(r"\{\d+(?:,\d*)?\}", p[i:])
+            if m and out and out[-1] not in ("", "(", "|", "^", "$"):
+                out.append(m.group(0))
+                i += m.end()
+                continue
+            out.append(r"\{")
+            i += 1
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def blood_re(p):
     p = re.sub(r"\[:(\w+):\]", lambda m: POSIX[m.group(1)], p)
-    p = p.replace(r"\z", r"\Z")
     p = ranges(scope_flags(p))
-    re.compile(p, re.ASCII)  # RE2's \w \d \s \b are ASCII
-    return p
+    p = escape_literal_braces(p)
+    # Validate syntax with Python re (translating \z -> \Z only for Python's parser)
+    re.compile(p.replace(r"\z", r"\Z"), re.ASCII)
+    # Blood's pkg/regex uses \z for end-of-text
+    return p.replace(r"\Z", r"\z")
 
 
 # -------------------------------------------------- betterleaks filters
@@ -221,7 +254,7 @@ def parse_filter(text):
             continue  # a file path: memory has none
         m = re.fullmatch(r"(!?)matchesAny\(%s, (\[.*\])\)" % SECRET, t)
         if m:
-            xs = [python_re(x) for x in cel_strings(m.group(2))]
+            xs = [blood_re(x) for x in cel_strings(m.group(2))]
             if m.group(1):
                 keep.append("|".join("(?:%s)" % x for x in xs))
             else:
@@ -252,7 +285,7 @@ def betterleaks(data):
             dropped.append(r["id"])
             continue
         rules.append((r["id"], sorted({k.lower() for k in r["keywords"]}),
-                      python_re(r["regex"]), r.get("secretGroup", 0)) + f)
+                      blood_re(r["regex"]), r.get("secretGroup", 0), "") + f)
     return rules, stop[1], dropped
 
 
@@ -261,83 +294,139 @@ def microsoft(data):
     for x in json.loads(data):
         rules.append(("%s %s" % (x["Id"], x["Name"]),
                       sorted({s.lower() for s in x["Signatures"]}),
-                      python_re(x["Pattern"]), "refine", "", [], []))
+                      blood_re(x["Pattern"]), 0, "refine", "", [], []))
     return rules
 
 
-# ------------------------------------------------------------- output
+# ------------------------------------------------------------- Blood output
 
-def lit(s):
-    if isinstance(s, str):
-        for q in ("'", '"'):
-            if q not in s and not s.endswith("\\") and "\n" not in s:
-                return "r" + q + s + q
-    return repr(s)
+def blood_str(s):
+    """Encode a Python string as a Blood string literal (never interpolates `$`)."""
+    out = ['"']
+    for ch in s:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "$":
+            out.append("$$")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ord(ch) < 32 or ord(ch) == 127:
+            out.append("\\x%02x" % ord(ch))
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
 
 
-def tup(xs):
-    xs = [lit(x) for x in xs]
-    return "(%s,)" % xs[0] if len(xs) == 1 else "(%s)" % ", ".join(xs)
+def blood_vec(xs):
+    if not xs:
+        return "[]"
+    return "[" + ", ".join(blood_str(x) for x in xs) + "]"
 
 
-def block(bl, ms):
+def kw_cond(kws):
+    return " || ".join("low.contains(%s)" % blood_str(k) for k in kws)
+
+
+def render_blood(bl, ms):
     rules, stop, dropped = bl
-    out = [BEGIN + " by tools/gen_credentials.py: edit that, not this.",
-           "# From %s %s, %s" % (BETTERLEAKS["name"], BETTERLEAKS["tag"],
-                                 BETTERLEAKS["file"]),
-           "#   %s, MIT License, %s" % (BETTERLEAKS["home"],
-                                       BETTERLEAKS["copyright"]),
-           "# and %s %s," % (MICROSOFT["name"], MICROSOFT["tag"][:12]),
-           "#   GeneratedRegexPatterns/%s" % MICROSOFT["file"],
-           "#   %s, MIT License, %s" % (MICROSOFT["home"],
-                                       MICROSOFT["copyright"]),
-           "# A rule: (keywords, regex, the secret's group, its entropy,",
-           "# drop it if it matches any of these, keep it only if it matches "
-           "all of these)",
-           "CREDENTIAL_IGNORE = %s" % tup(stop),
-           "CREDENTIAL_RULES = ("]
-    for rid, kw, rx, grp, ent, drop, keep in rules + ms:
-        out.append("    # " + rid)
-        out.append("    (%s, %s, %s, %s, %s, %s)," % (
-            tup(kw), lit(rx), lit(grp), lit(ent), tup(drop), tup(keep)))
-    out.append(")")
-    out.append(END)
-    return "\n".join(out) + "\n", dropped
-
-
-def splice(text, new):
-    a, b = text.find(BEGIN), text.find(END)
-    if a < 0 or b < a:
-        sys.exit("memo has no %s ... %s block." % (BEGIN, END))
-    return text[:a] + new + text[text.index("\n", b) + 1:]
+    all_rules = rules + ms
+    out = [
+        "namespace optmem;",
+        "",
+        "// GENERATED by tools/gen_credentials.py: edit that, not this.",
+        "// From %s %s, %s" % (BETTERLEAKS["name"], BETTERLEAKS["tag"],
+                               BETTERLEAKS["file"]),
+        "//   %s, MIT License, %s" % (BETTERLEAKS["home"],
+                                      BETTERLEAKS["copyright"]),
+        "// and %s %s," % (MICROSOFT["name"], MICROSOFT["tag"][:12]),
+        "//   GeneratedRegexPatterns/%s" % MICROSOFT["file"],
+        "//   %s, MIT License, %s" % (MICROSOFT["home"],
+                                      MICROSOFT["copyright"]),
+        "",
+        "pub fn credential_ignore_patterns() -> Vec<str> {",
+        "    [",
+    ]
+    for p in stop:
+        out.append("        %s," % blood_str(p))
+    out += [
+        "    ]",
+        "}",
+        "",
+        "/// Scans `text` (with pre-lowered `low`) against every generated rule.",
+        "/// Only compiles a rule's regex when at least one of its keywords appears.",
+        "pub fn scan_generated_credentials(text: str, low: str) -> bool fails { CredentialError } {",
+    ]
+    for rid, kw, rx, grp_idx, grp_name, ent, drop, keep in all_rules:
+        out.append("    // %s" % rid)
+        out.append("    if %s {" % kw_cond(kw))
+        out.append(
+            "        if match_linear_rule(text, RuleSpec { pattern: %s, group_index: %d, group_name: %s, entropy: %s, drop: %s, keep: %s })? { return true }"
+            % (blood_str(rx), grp_idx, blood_str(grp_name), blood_str(ent),
+               blood_vec(drop), blood_vec(keep))
+        )
+        out.append("    }")
+    out += [
+        "    false",
+        "}",
+        "",
+        "/// Returns every generated rule pattern, drop pattern, and keep pattern",
+        "/// so tests can prove all compiled regexes are accepted by pkg/regex.",
+        "priv fn all_generated_patterns() -> Vec<str> {",
+        "    let out: Vec<str> = Vec.with_capacity(%d)" % (len(all_rules) + len(stop) + 40),
+        "    for p in move credential_ignore_patterns() {",
+        "        out.push(move p)",
+        "    }",
+    ]
+    seen = set()
+    for _, _, rx, _, _, _, drop, keep in all_rules:
+        for pat in [rx] + list(drop) + list(keep):
+            if pat not in seen:
+                seen.add(pat)
+                out.append("    out.push(%s)" % blood_str(pat))
+    out += [
+        "    out",
+        "}",
+        "",
+    ]
+    return "\n".join(out), dropped, len(all_rules)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--check", action="store_true",
-                    help="exit 1 if memo's block differs from the sources")
+                    help="exit 1 if credentials_generated.blood differs from the sources")
     ap.add_argument("--sources", metavar="DIR",
                     help="read %s and %s from DIR instead of the network"
                     % (BETTERLEAKS["file"], MICROSOFT["file"]))
     a = ap.parse_args()
-    new, dropped = block(betterleaks(fetch(BETTERLEAKS, a.sources)),
-                         microsoft(fetch(MICROSOFT, a.sources)))
-    with open(MEMO, encoding="utf-8", newline="") as f:
-        old = f.read()
-    text = splice(old, new)
+    new, dropped, count = render_blood(
+        betterleaks(fetch(BETTERLEAKS, a.sources)),
+        microsoft(fetch(MICROSOFT, a.sources)),
+    )
+    old = ""
+    if os.path.exists(OUT_BLOOD):
+        with open(OUT_BLOOD, encoding="utf-8", newline="") as f:
+            old = f.read()
     if a.check:
-        if text != old:
-            sys.exit("memo's credential rules are out of date: run "
+        if new != old:
+            sys.exit("credentials_generated.blood is out of date: run "
                      "tools/gen_credentials.py")
-        print("memo's credential rules are current.")
+        print("credentials_generated.blood is current (%d rules)." % count)
         return
     if dropped:
         print("dropped, filter not understood: " + ", ".join(dropped),
               file=sys.stderr)
-    if text != old:
-        with open(MEMO, "w", encoding="utf-8", newline="") as f:
-            f.write(text)
-    print("%d rules written." % new.count("\n    # "))
+    if new != old:
+        with open(OUT_BLOOD, "w", encoding="utf-8", newline="") as f:
+            f.write(new)
+    print("%d rules written to credentials_generated.blood." % count)
 
 
 if __name__ == "__main__":

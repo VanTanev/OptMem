@@ -2,3 +2,8 @@ anim/node_modules/
 anim/frames/
 anim/shots/
 .DS_Store
+.blood/
+target/
+__pycache__/
+memo.exe
+*.o

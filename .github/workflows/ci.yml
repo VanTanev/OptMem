@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.21"
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang and musl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld musl-dev musl-tools
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version "${BLOOD_VERSION}"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Verify Blood checks, lint, and tests
+        run: |
+          blood --version
+          blood pkg fetch
+          blood load .
+          blood check --all-errors
+          blood lint main.blood cover.blood store.blood credentials.blood credentials_generated.blood query.blood sqlite.blood wordpiece.blood bert.blood search.blood optmem_tests.blood
+          blood test --show-output
+
+      - name: Build release binary and run black-box CLI suite
+        run: |
+          mkdir -p target
+          blood build --release -o target/memo
+          python3 test.py --bin target/memo
+          python3 tools/gen_credentials.py --check
+
+      - name: Verify static musl build
+        run: |
+          blood build --release --target x86_64-unknown-linux-musl -o target/memo-musl
+          file target/memo-musl
+          python3 test.py --bin target/memo-musl
