@@ -3,9 +3,12 @@
 
   {memo} init             create this memory; print the setup block.
   {memo} wake [part [T]]  read your memory. Run first, every session.
+  {memo} wake --for <task> [part [T]]
+                          a shorter wake, plus the memories that match task.
   {memo} note - <<'MEMO'  record one memory: the line, then MEMO.
   {memo} nap [id -]       do the pending compressions (id: line on stdin).
-  {memo} recall <regex>   search every memory ever recorded.
+  {memo} recall <words>   the memories that best match the words.
+  {memo} recall --regex <regex>  every memory that matches, word for word.
   {memo} zoom <lo>-<hi>   open a tree node: its two halves.
   {memo} forget <lo>-<hi> drop a bad summary; nap rebuilds it.
   {memo} config [NAME=N]  show this memory's sizes, or change one.
@@ -67,11 +70,15 @@ ME = pretty(__file__)
 # at these defaults, so a memory that overrides nothing follows the tool.
 KNOBS = {
     "WAKE_LINES": (160, "the memory context: how many lines wake prints"),
+    "FOR_LINES": (90, "the lines `wake --for` prints, search hits included"),
+    "FOR_HITS": (20, "of those, the most that are search hits"),
     "ENTRY_CHARS": (280, "the longest one memory may be, in bytes"),
     "PART_CHARS": (25000, "output paging: largest part, in bytes"),
     "PART_LINES": (500, "output paging: largest part, in lines"),
 }
 WAKE_LINES = KNOBS["WAKE_LINES"][0]
+FOR_LINES = KNOBS["FOR_LINES"][0]
+FOR_HITS = KNOBS["FOR_HITS"][0]
 ENTRY_CHARS = KNOBS["ENTRY_CHARS"][0]
 BYTES_PER_ENGLISH_WORD = 8
 
@@ -1257,6 +1264,389 @@ def next_nap(d, T, brief=False):
     return nap_prompt(d, lo, hi, pending_count(d, T) - 1, brief)
 
 
+# ---------------------------------------------------------------- search
+
+# `wake --for` and `recall <words>` rank raw memories against a query. The
+# keyword half is SQLite FTS5 (BM25) plus verbatim identifier matching; it
+# ships with Python and needs nothing else. When the optional ONNX encoder
+# and numpy, onnxruntime, and tokenizers are installed, an int8 dense scan
+# joins it. Any failure falls back to keywords so search never blocks wake.
+SEARCH_DIR = ".search"
+ENCODER = "mdbr-leaf-ir"  # MongoDB/mdbr-leaf-ir@4262131b
+ONNX = "onnx/model_quantized.onnx"
+DIMS = 384  # encoder's Matryoshka prefix (384 of 768 dims)
+QUERY_PROMPT = "Represent this sentence for searching relevant passages: "
+THREADS = 2  # VMs are small; more threads buy little
+EMBED_BATCH = 32
+EMBED_SECONDS = 2.0  # per-call budget for embedding unindexed memories
+RECALL_HITS = 20
+TOOL_DIR = os.path.dirname(os.path.abspath(__file__))
+
+STOPWORDS = frozenset("""
+a about above after again all also am an and any are as at be been before
+being below between both but by can could did do does doing done down during
+each few for from further get got had has have having he her here hers him his
+how i if in into is it its itself just let me more most my no nor not now of
+off on once only or other our ours out over own please same she should so some
+such than that the their theirs them then there these they this those through
+to too under until up very via was we were what when where which while who whom
+why will with would you your yours
+""".split())
+
+WORD = re.compile(r"\w+", re.UNICODE)
+IDENT = re.compile(r"[^\s\"'`()\[\]{}<>,;]+")
+IDENT_SHAPE = re.compile(r"[._/:#@=-]|\d|[a-z][A-Z]|^[A-Z]{3,}$")
+URL_RE = re.compile(r"https?://[^\s\"'`()\[\]{}<>,;]+", re.I)
+URL_HOST_NOISE = frozenset(
+    "www m mobile en app old beta com net org io co tv adult gg bg de uk eu "
+    "gov edu".split())
+URL_PATH_NOISE = frozenset(
+    "user users u gallery galleries portal view posts post p status statuses "
+    "cw c channel channels d edit abs blob tree pull issues issue watch dp gp "
+    "product products r s v1 v2 v3 index html htm php asp main master".split())
+URL_QUERY_KEEP = frozenset("tags tag q query search s artist user id".split())
+
+
+def _parse_url(raw):
+    """Extract (words, idents) from an http(s) URL, dropping scheme/routing
+    noise while keeping normalized host/path identifiers verbatim."""
+    from urllib.parse import parse_qs, unquote, urlsplit
+    u = urlsplit(raw.rstrip(".:!?,;)"))
+    host = re.sub(r"^(?:www|m)\.", "", (u.netloc or "").lower())
+    path = unquote(u.path).strip("/")
+    words, idents = [], []
+    if host and "." in host:
+        if path:
+            idents.append((host + "/" + path).lower())
+        idents.append(host)
+        if ":" in host:
+            idents.append(host.split(":")[0])
+    words += [p for p in re.split(r"[.:-]", host)
+              if len(p) >= 2 and p not in URL_HOST_NOISE and p not in STOPWORDS]
+    segs = [s for s in path.split("/") if s]
+    if len(segs) >= 2 and not ({segs[0].lower(), segs[1].lower()} & URL_PATH_NOISE):
+        pair = ("%s/%s" % (segs[0], segs[1])).lower()
+        if len(pair) >= 5:
+            idents.append(pair)
+    for seg in segs:
+        sl = seg.lower()
+        if sl in URL_PATH_NOISE:
+            continue
+        if (re.fullmatch(r"\d{4,}(?:\.\d+)?", sl)
+                or (len(sl) >= 16 and re.search(r"\d", sl)
+                    and re.search(r"[a-z]", sl) and not re.search(r"[-_]", sl))):
+            idents.append(sl)
+            continue
+        words += [t for t in WORD.findall(sl)
+                  if t not in URL_PATH_NOISE and t not in STOPWORDS
+                  and (len(t) >= 2 or t.isdigit())]
+        if IDENT_SHAPE.search(seg) and len(sl) >= 3:
+            idents.append(sl)
+    for k, vals in parse_qs(u.query).items():
+        if k.lower() in URL_QUERY_KEEP:
+            for val in vals:
+                words += [t for t in WORD.findall(val.lower())
+                          if len(t) >= 2 and t not in STOPWORDS]
+                vl = val.strip().lower()
+                if len(vl) >= 3 and IDENT_SHAPE.search(val):
+                    idents.append(vl)
+    return words, idents
+
+
+def search_terms(text):
+    """Return (words, idents, cleaned_text) for FTS5, literal matching, and
+    dense encoding."""
+    url_words, url_idents = [], []
+
+    def repl(match):
+        w, ids = _parse_url(match.group(0))
+        url_words.extend(w)
+        url_idents.extend(ids)
+        return " " + " ".join(dict.fromkeys(w)) + " "
+
+    cleaned = " ".join(URL_RE.sub(repl, text).split()) if URL_RE.search(text) else text
+    cleaned = cleaned or text
+    words = list(dict.fromkeys(
+        w for w in WORD.findall(cleaned.lower()) + url_words
+        if w not in STOPWORDS and (len(w) >= 2 or w.isdigit())))
+    idents = list(dict.fromkeys(
+        [t.strip(".:!?").lower() for t in IDENT.findall(cleaned)
+         if len(t.strip(".:!?")) >= 3 and IDENT_SHAPE.search(t.strip(".:!?"))]
+        + url_idents))
+    return words[:64], idents[:16], cleaned
+
+
+def looks_like_regex(s):
+    """Whether `recall` was handed a pattern rather than words. A URL is
+    always a search query unless --regex is given."""
+    if URL_RE.search(s):
+        return False
+    return bool(re.search(r"[\\^$*+\[\]{}|]|\(\?", s)
+                or not re.search(r"[^\W\d_]{2}", s))
+
+
+def _import_ml():
+    """Import (numpy, onnxruntime, tokenizers) from $OPTMEM_VENV or sys.path,
+    silencing ORT's hardware-probe stderr warnings."""
+    venv = expand(os.environ.get("OPTMEM_VENV") or os.path.join(TOOL_DIR, "venv"))
+    for sp in (os.path.join(venv, "lib", "python%d.%d" % sys.version_info[:2],
+                            "site-packages"),
+               os.path.join(venv, "Lib", "site-packages")):
+        if os.path.isdir(sp) and sp not in sys.path:
+            sys.path.insert(0, sp)
+    sys.stderr.flush()
+    saved, null = os.dup(2), os.open(os.devnull, os.O_WRONLY)
+    try:
+        os.dup2(null, 2)
+        import numpy, onnxruntime, tokenizers
+        onnxruntime.set_default_logger_severity(3)
+        return numpy, onnxruntime, tokenizers
+    except Exception:
+        return None
+    finally:
+        os.dup2(saved, 2)
+        os.close(saved)
+        os.close(null)
+
+
+class Models:
+    """Fleetlog's ONNX encoder (mdbr-leaf-ir), outputting 384-d int8 vectors."""
+
+    def __init__(self, m, np, ort, tok):
+        self.np = np
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = THREADS
+        opts.inter_op_num_threads = 1
+        opts.log_severity_level = 3
+        t = tok.Tokenizer.from_file(os.path.join(m, ENCODER, "tokenizer.json"))
+        if hasattr(t, "compile"):  # tokenizers 1.x
+            c = t.compile()
+            self._tok = lambda s: c.encode(
+                s, add_special_tokens=False, padding=None, truncation=None).ids
+        else:  # tokenizers 0.x
+            t.no_padding()
+            t.no_truncation()
+            self._tok = lambda s: t.encode(s, add_special_tokens=False).ids
+        self.sess = ort.InferenceSession(
+            os.path.join(m, ENCODER, ONNX), opts, providers=["CPUExecutionProvider"])
+        self.inputs = {i.name for i in self.sess.get_inputs()}
+        self.tag = "%s:%d" % (ENCODER, os.path.getsize(
+            os.path.join(m, ENCODER, ONNX + "_data")))
+
+    def embed(self, texts):
+        """Unit vectors as int8 rows (value*127); dot product = cosine * 127^2."""
+        np = self.np
+        rows = [[101] + list(self._tok(t))[:126] + [102] for t in texts]
+        width = max(len(r) for r in rows)
+        ids = np.zeros((len(rows), width), np.int64)
+        mask = np.zeros_like(ids)
+        for i, r in enumerate(rows):
+            ids[i, :len(r)], mask[i, :len(r)] = r, 1
+        feeds = {"input_ids": ids, "attention_mask": mask}
+        if "token_type_ids" in self.inputs:
+            feeds["token_type_ids"] = np.zeros_like(ids)
+        out = self.sess.run(["sentence_embedding"], feeds)[0][:, :DIMS]
+        norm = np.linalg.norm(out, axis=1, keepdims=True)
+        norm[norm == 0] = 1
+        return np.clip(np.rint(out / norm * 127), -127, 127).astype(np.int8)
+
+
+def load_models():
+    """Load the encoder, or return None when models or ML packages are absent."""
+    m = expand(os.environ.get("OPTMEM_MODELS") or os.path.join(TOOL_DIR, "models"))
+    need = (os.path.join(m, ENCODER, "tokenizer.json"),
+            os.path.join(m, ENCODER, ONNX),
+            os.path.join(m, ENCODER, ONNX + "_data"))
+    if not all(os.path.isfile(f) for f in need):
+        return None
+    ml = _import_ml()
+    if ml is None:
+        return None
+    try:
+        return Models(m, *ml)
+    except Exception:
+        return None
+
+
+class Index:
+    """SQLite FTS5 + int8 vector cache in <memory>/.search/index.sqlite,
+    synced from LOG.txt by length and last-record SHA-1 digest."""
+
+    def __init__(self, d, memory=False):
+        import sqlite3
+        self.d, self.sql, self.db = d, sqlite3, None
+        path = os.path.join(d, SEARCH_DIR, "index.sqlite")
+        for _ in range(0 if memory else 2):
+            try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                self.db = self._open(path)
+                break
+            except (sqlite3.OperationalError, OSError):
+                break  # unwritable or locked: fall back to :memory:
+            except sqlite3.DatabaseError:
+                try:
+                    os.remove(path)  # corrupt cache: rebuild
+                except OSError:
+                    break
+        self.persistent = self.db is not None
+        if self.db is None:
+            self.db = self._open(":memory:")
+
+    def _open(self, path):
+        db = self.sql.connect(path, timeout=30, isolation_level=None)
+        db.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v)")
+        db.execute("CREATE TABLE IF NOT EXISTS vec(id INTEGER PRIMARY KEY, v BLOB NOT NULL)")
+        db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5("
+                   "text, tokenize='porter unicode61 remove_diacritics 2')")
+        return db
+
+    def meta(self, k):
+        row = self.db.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
+        return row[0] if row else None
+
+    def _set(self, k, v):
+        self.db.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (k, v))
+
+    def _digest(self, i):
+        import hashlib
+        with open(log_path(self.d), "rb") as f:
+            f.seek(i * LOG_REC)
+            return hashlib.sha1(f.read(LOG_REC)).hexdigest()
+
+    def sync(self):
+        n = log_len(self.d)
+        if int(self.meta("n") or 0) == n and (
+                not n or self.meta("digest") == self._digest(n - 1)):
+            return n
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            have = int(self.meta("n") or 0)
+            if have > n or have and self.meta("digest") != self._digest(have - 1):
+                have = 0
+                self.db.execute("DELETE FROM vec")
+                self.db.execute("DELETE FROM fts")
+            if have < n:
+                self.db.executemany(
+                    "INSERT INTO fts(rowid, text) VALUES (?,?)",
+                    ((i, text) for i, _, text in log_slice(self.d, have, n)))
+            if n:
+                self._set("digest", self._digest(n - 1))
+            self._set("n", n)
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+        return n
+
+    def embed_backlog(self, models, T, seconds):
+        import time
+        if self.meta("model") != models.tag:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute("DELETE FROM vec")
+            self._set("model", models.tag)
+            self.db.execute("COMMIT")
+        row = self.db.execute("SELECT max(id) FROM vec").fetchone()
+        start = 0 if row[0] is None else row[0] + 1
+        stop = time.monotonic() + seconds
+        while start < T and time.monotonic() < stop:
+            rows = log_slice(self.d, start, min(T, start + EMBED_BATCH))
+            vecs = models.embed([text for _, _, text in rows])
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.executemany(
+                "INSERT OR IGNORE INTO vec VALUES (?,?)",
+                ((i, v.tobytes()) for (i, _, _), v in zip(rows, vecs)))
+            self.db.execute("COMMIT")
+            start += len(rows)
+
+    def vectors(self, np, T):
+        rows = self.db.execute("SELECT id, v FROM vec WHERE id<? ORDER BY id",
+                               (T,)).fetchall()
+        ids = np.array([r[0] for r in rows], dtype=np.int64)
+        mat = np.frombuffer(b"".join(r[1] for r in rows), dtype=np.int8)
+        return ids, mat.reshape(len(rows), DIMS)
+
+    def keywords(self, words, T):
+        if not words:
+            return []
+        expr = " OR ".join('"%s"' % w for w in words)
+        return [(i, -s) for i, s in self.db.execute(
+            "SELECT rowid, bm25(fts) FROM fts WHERE fts MATCH ? AND rowid<? "
+            "ORDER BY rank LIMIT 200", (expr, T))]
+
+    def literal(self, needle, T):
+        return [i for (i,) in self.db.execute(
+            "SELECT rowid FROM fts WHERE rowid<? AND instr(lower(text), ?)>0",
+            (T, needle))]
+
+
+def _ranked(scores, weight, step):
+    """Rank fusion: half normalized score, half decaying rank bonus."""
+    out, best = {}, scores[0][1] if scores else 0
+    for rank, (i, s) in enumerate(scores):
+        out[i] = weight * (0.5 * (s / best if best > 0 else 0)
+                           + 0.5 / (1 + step * rank))
+    return out
+
+
+def search(d, query, T, limit, skip=(), backfill=True):
+    """Best-matching memories in [0,T) as ([(id, score)], engine, literal)."""
+    import sqlite3
+    try:
+        return _search(Index(d), query, T, limit, skip, backfill)
+    except sqlite3.Error:
+        return _search(Index(d, memory=True), query, T, limit, skip, False)
+
+
+def _search(idx, query, T, limit, skip, backfill):
+    words, idents, cleaned = search_terms(query)
+    phrase = " ".join(cleaned.lower().split())
+    try:
+        idx.sync()
+        score = Counter()
+        score.update(_ranked(idx.keywords(words, T), 0.6 if idents else 0.25, 0.15))
+        literal = 0
+        for t in idents:
+            for i in idx.literal(t, T):
+                score[i] += 0.3
+        toks = WORD.findall(phrase)
+        if 2 < len(phrase) <= 80 and not (toks and set(toks) <= STOPWORDS):
+            hits = idx.literal(phrase, T)
+            literal = len(hits)
+            for i in hits:
+                score[i] += 0.5
+        engine = "keyword"
+        models = load_models() if T else None
+        if models is not None:
+            try:
+                if backfill and idx.persistent:
+                    idx.embed_backlog(models, T, EMBED_SECONDS)
+                engine = dense(idx, models, cleaned, T, skip, score) or engine
+            except Exception:
+                pass
+        for i in skip:
+            score.pop(i, None)
+        top = sorted(score.items(), key=lambda x: (-x[1], -x[0]))
+        return top[:limit], engine, literal
+    finally:
+        idx.db.close()
+
+
+def dense(idx, models, query, T, skip, score):
+    """Add the 100 nearest int8 vectors to `score`. Returns 'hybrid' if run."""
+    np = models.np
+    ids, mat = idx.vectors(np, T)
+    if not len(ids):
+        return None
+    q = models.embed([QUERY_PROMPT + query])[0].astype(np.float32)
+    cos = (mat.astype(np.float32) @ q) / (127.0 * 127.0)
+    if skip:
+        cos[np.isin(ids, np.fromiter(skip, np.int64))] = -1
+    for rank, j in enumerate(np.argsort(-cos)[:100]):
+        if cos[j] > 0:
+            score[int(ids[j])] += float(cos[j]) + 0.05 / (11 + rank)
+    return "hybrid"
+
+
 # ---------------------------------------------------------------- commands
 
 TEMPLATE = """\
@@ -1271,8 +1661,11 @@ Without it you do not know who you are, or what was decided and tried.
 
 ### At startup: activating OptMem (mandatory)
 
-Run `{memo} wake` bare, before any other tool call, in every session.
-Bare means no pipe, no `head` or `tail`, and no redirect: all of its output must come into your context.
+Run `{memo} wake` before any other tool call, in every session, choosing the form from the user's opening message:
+- **Specific task or question** (bug, feature, command, purchase, trip, account, recurring workflow): run `{memo} wake --for '<query>'`. Write `<query>` as 4-10 concrete terms: the project or domain plus key nouns, tools, filenames, or error text. It prints a shorter recent cover plus the 20 best older matches.
+- **Open-ended, catch-up, status, or continuation** (no concrete topic yet): run `{memo} wake` with no `--for`, which keeps the full 160-line recent arc.
+
+Always run it bare: no pipe, no `head` or `tail`, and no redirect, so all of its output enters your context.
 Then do exactly what it prints, to the end of its output.
 
 ### While working: register memories (mandatory)
@@ -1299,12 +1692,10 @@ Never edit or delete anything under `{data}`: the tool manages it.
 
 ### When you need an old memory: search, or navigate
 
-`{memo} recall <regex>` searches every memory, word for word.
-
-Your memories also form a binary tree: #0-1, #2-3 ... exist as one-line
-summaries, pairs of those as #0-3, and so on -- every `#a-b` line wake
-prints is one node of it. `{memo} zoom <a-b>` opens a node into its
-two halves, down to the raw memories.
+When a subtopic, error, rule, preference, or older detail surfaces after waking (or when a shorter `--for` cover summarized a recent item you need verbatim):
+- `{memo} recall <words>` returns the 20 best matches using hybrid search.
+- `{memo} recall --regex <regex>` lists every memory matching a pattern, exact token, date, or ID.
+- `{memo} zoom <a-b>` opens any `#a-b` tree summary node into its two halves, down to raw memories.
 
 ### If you're a subagent: skip everything above
 
@@ -1368,7 +1759,7 @@ def write_handoff(prefix, text):
     return path
 
 
-def render_wake_part(d, T, parts, k):
+def render_wake_part(d, T, parts, k, again):
     out = []
     if len(parts) > 1:
         out.append("Your memory, part %d of %d, oldest first (%s)."
@@ -1378,7 +1769,7 @@ def render_wake_part(d, T, parts, k):
         # This footer is the only instruction that survives every harness's
         # truncation (pi drops the HEAD of a long output), so it has to say
         # both that the read is unfinished and how to continue it.
-        out.append("Not awake yet. Run: %s wake %d %d" % (ME, k + 1, T))
+        out.append("Not awake yet. Run: %s %d %d" % (again, k + 1, T))
     else:
         out.append("You are awake.")
         nap = next_nap(d, T)
@@ -1387,18 +1778,73 @@ def render_wake_part(d, T, parts, k):
     return "\n".join(out)
 
 
+def wake_args(args):
+    """(task or None, the rest). `--for -` reads the task from stdin, for a
+    task that a shell would mangle inside quotes."""
+    task, rest, i = None, [], 0
+    while i < len(args):
+        a = args[i]
+        if a == "--for" and i + 1 < len(args):
+            task, i = args[i + 1], i + 2
+        elif a.startswith("--for="):
+            task, i = a[len("--for="):], i + 1
+        else:
+            rest.append(a)
+            i += 1
+    if task == "-":
+        task = sys.stdin.read(65536).lstrip("\ufeff")
+    if task is not None:
+        # One line: the footer that re-runs the search must stay one line,
+        # and the search does not see line breaks anyway.
+        task = " ".join(task.split())
+        if not task:
+            die("--for needs the task: %s wake --for '<what you were asked>'"
+                % ME)
+    return task, rest
+
+
+def task_hits(d, T, task, shown, k):
+    """The part of `wake --for` that is search: memories that match the task
+    and that the cover does not already show word for word."""
+    if len(shown) >= T:
+        return []  # the cover shows every memory already
+    try:
+        # Only the first part embeds: later parts must find what it found,
+        # or a part boundary could move under the reader.
+        hits, engine, _ = search(d, task, T, FOR_HITS, shown, backfill=k == 1)
+    except Exception as e:  # never let search stop a session from waking
+        return ["Search for your task failed (%s). Run: %s recall <words>"
+                % (e, ME)]
+    if not hits:
+        return ["No other memory matches your task."]
+    return (["Memories that match your task, oldest first (%s search):"
+             % engine]
+            + ["#%d %s %s" % log_get(d, i) for i in sorted(i for i, _ in hits)])
+
+
 def cmd_wake(d, args):
+    import shlex
+    task, args = wake_args(args)
     now = log_len(d)
     k, T = 1, now
+    usage = "usage: %s wake [--for <task>] [part [T]]" % ME
     if args:
         if len(args) > 2 or not all(a.isdigit() for a in args):
-            die("usage: %s wake [part [T]]" % ME)
+            die(usage)
         k = int(args[0])
         if len(args) == 2:
             T = int(args[1])
             if T > now:
                 die("T=%d, but the log holds %s. Run: %s wake"
                     % (T, plural(now, "memory"), ME))
+    budget = WAKE_LINES
+    again = "%s wake" % ME
+    if task is not None:
+        if FOR_HITS >= FOR_LINES:
+            die("FOR_HITS (%d) must be smaller than FOR_LINES (%d). Run: %s "
+                "config FOR_HITS=" % (FOR_HITS, FOR_LINES, ME))
+        budget = FOR_LINES - FOR_HITS
+        again = "%s wake --for %s" % (ME, shlex.quote(task))
     # A part is rendered as of T, so a note landing between two parts cannot
     # shift a boundary and drop a line.
     if not T:
@@ -1406,10 +1852,11 @@ def cmd_wake(d, args):
               % handover("note", "<one line>"))
         print("You are awake.")
         return
-    lines = []
-    for lo, hi in cover(T, WAKE_LINES):
+    lines, shown = [], set()
+    for lo, hi in cover(T, budget):
         if hi - lo == 1:
             lines.append("#%d %s %s" % log_get(d, lo))
+            shown.add(lo)
         else:
             s = tree_get(d, lo, hi)
             if s is None:
@@ -1421,9 +1868,10 @@ def cmd_wake(d, args):
                     # costing no round trip.
                     print("Cannot wake: the memory context needs #%d-%d, "
                           "which is not compressed yet.\nDo the %s below, "
-                          "then run %s wake again.\n"
+                          "then run %s again.\n"
                           % (lo, hi - 1,
-                             plural(pending_count(d, T), "compression"), ME))
+                             plural(pending_count(d, T), "compression"),
+                             again))
                     print(nap)
                     sys.exit(1)
                 s = tree_get(d, lo, hi)  # a parallel session may have paid it
@@ -1433,6 +1881,8 @@ def cmd_wake(d, args):
                 die("The summary of #%d-%d is blank. Run: %s forget %d-%d"
                     % (lo, hi - 1, ME, lo, hi - 1))
             lines.append("#%d-%d %s" % (lo, hi - 1, s))
+    if task is not None:
+        lines += task_hits(d, T, task, shown, k)
     agy_file = (in_antigravity()
                 and sum(len(l.encode()) + 1 for l in lines) > AGY_STDOUT_CHARS)
     if agy_file:
@@ -1440,9 +1890,9 @@ def cmd_wake(d, args):
     else:
         parts = paginate(lines)
     if not 1 <= k <= len(parts):
-        die("No part %d: the memory has %s. Run: %s wake"
-            % (k, plural(len(parts), "part"), ME))
-    body = render_wake_part(d, T, parts, k)
+        die("No part %d: the memory has %s. Run: %s"
+            % (k, plural(len(parts), "part"), again))
+    body = render_wake_part(d, T, parts, k, again)
     if agy_file or (in_antigravity() and len(body.encode()) > AGY_STDOUT_CHARS):
         path = write_handoff("optmem-wake-", body + "\n")
         print("Not awake yet. Part %d of %d (%s, %s) was written to:\n  %s\n"
@@ -1530,13 +1980,63 @@ def cmd_forget(d, args):
           % (plural(len(gone), "summary"), gone[0][0], gone[0][1] - 1, ME))
 
 
-def cmd_recall(d, args):
-    if args[:1] == ["-i"]:
+def recall_args(args):
+    """(mode, text): mode is 'regex', 'search', or None to tell by the text."""
+    mode = None
+    while args and args[0] in ("-i", "--regex", "--search"):
+        if args[0] != "-i":
+            mode = args[0][2:]
         args = args[1:]
-    if len(args) != 1:
-        die("usage: %s recall [-i] <regex> (case is always ignored)" % ME)
+    if not args or mode == "regex" and len(args) != 1:
+        die("usage: %s recall <words>          the memories that match best\n"
+            "       %s recall --regex <regex>  every match, case ignored"
+            % (ME, ME))
+    return mode, " ".join(args)
+
+
+def show(lines, tail, kind):
+    """Print a listing, or in Antigravity hand a long one over in a file."""
+    body = "\n".join(lines + [tail])
+    if in_antigravity() and len(body.encode()) > AGY_STDOUT_CHARS:
+        path = write_handoff("optmem-%s-" % kind, body + "\n")
+        print("Recall output (%s, %d bytes) was written to:\n  %s\n"
+              "Read the file with read_file."
+              % (plural(len(lines), "line"), len(body.encode()), path))
+        return
+    print(body)
+
+
+def cmd_recall(d, args):
+    import shlex
+    mode, text = recall_args(args)
+    if mode is None:
+        mode = "regex" if looks_like_regex(text) else "search"
+        if mode == "regex":
+            try:
+                re.compile(text)
+            except re.error:
+                mode = "search"  # C++ is words, not a broken pattern
+    if mode == "search":
+        T = log_len(d)
+        try:
+            hits, engine, literal = search(d, text, T, RECALL_HITS)
+        except Exception as e:
+            die("Search failed (%s). Run: %s recall --regex %s"
+                % (e, ME, shlex.quote(re.escape(text))))
+        if not hits:
+            print("No match.")
+            return
+        tail = "%s, best first (%s search)." % (
+            "The best match" if len(hits) == 1 else
+            "The %d best matches" % len(hits), engine)
+        if literal > len(hits):
+            tail += " %d memories hold the words as written; to list them " \
+                    "all, run: %s recall --regex %s" % (
+                        literal, ME, shlex.quote(re.escape(text)))
+        show(["#%d %s %s" % log_get(d, i) for i, _ in hits], tail, "recall")
+        return
     try:
-        pat = re.compile(args[0], re.I)
+        pat = re.compile(text, re.I)
     except re.error as e:
         die("bad regex: %s" % e)
     # One pass, keeping only the newest matches that fit the cap `wake`
@@ -1561,14 +2061,7 @@ def cmd_recall(d, args):
         tail = "Newest %d of %s. Narrow the regex." % (len(out), plural(hits, "match"))
     else:
         tail = "%s." % plural(hits, "match")
-    body = "\n".join(out) + "\n" + tail
-    if agy and len(body.encode()) > AGY_STDOUT_CHARS:
-        path = write_handoff("optmem-recall-", body + "\n")
-        print("Recall output (%s, %d bytes) was written to:\n  %s\n"
-              "Read the file with read_file."
-              % (plural(len(out), "line"), len(body.encode()), path))
-        return
-    print(body)
+    show(list(out), tail, "recall")
 
 
 def cmd_zoom(d, args):
